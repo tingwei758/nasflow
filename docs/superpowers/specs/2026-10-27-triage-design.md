@@ -204,15 +204,22 @@ stranded in `identifying` by a crash is not a dead end: `identifying` is absent
 from the poll loop's skip set today, so the next poll re-processes it and it
 leaves that state on its own.
 
-**Re-pushing an already-linked row leaves its staging folder behind.** This was
-the owner's explicit choice over having nasflow delete the links it made.
-nasflow forgets `dest_root`, so the old folder becomes invisible to it and the
-owner deletes it in File Station. Two consequences the UI must state plainly:
+**Re-pushing an already-linked row never deletes its staging folder.** This was
+the owner's explicit choice over having nasflow remove the links it made.
+nasflow forgets `dest_root`, and whether that leaves an orphan depends on the
+new answer:
 
-- If re-identification lands on the same name, `execute_links` raises
-  `LinkConflict` and the card stops with "destination conflict" — retryable, so
-  it clears once the old folder is gone. This is the same behaviour a 4K
-  re-download already has, and it is documented in the README.
+- **Same answer: nothing is orphaned.** `execute_links` treats a destination
+  that is already a hardlink to the same source as a no-op success
+  (`linker.py:70`), so the row re-files to the same folder and lands back on
+  `ready`. A same-answer re-push is idempotent. *(Corrected during
+  implementation: this design first claimed a `LinkConflict` here, which the
+  linker's existing no-op rule makes false. The `LinkConflict` path is real
+  only for a genuinely different file at the destination — the documented 4K
+  re-download case.)*
+- **Different answer: the first folder is orphaned.** The new name gets its own
+  folder, the old one stays on disk, and nasflow no longer tracks it. The owner
+  deletes it in File Station. This is the case the UI must state plainly.
 - A copy may also already be in the library. nasflow cannot see the library, so
   it cannot warn about that specifically; what it can do is show what it last
   did with the row ("moved to the library", "skipped by you").
@@ -315,9 +322,9 @@ Both of these are in the `data/` bind mount and survive `docker rm`:
 - **New torrents still flow:** a torrent appearing after the flag is set is
   `discovered` and filed as it is today.
 - **Send:** clears the stored answer and sets `discovered`; the next poll files
-  it; refused for `identifying`; from `ready` it forgets `dest_root` and leaves
-  the old folder on disk; a same-name re-identification stops with a retryable
-  destination conflict.
+  it; refused for `identifying`; from `ready` it forgets `dest_root` and deletes
+  nothing — the existing hardlink survives, still sharing its inode with the
+  source, and a same-answer re-push re-files to the same folder.
 - **Skip:** sets `ignored`; refused for `ready` and `identifying`; durable
   across a reopen.
 - **Bulk:** a mixed list applies the eligible hashes and reports the rest; an
