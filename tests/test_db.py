@@ -1,8 +1,11 @@
 import time
+from dataclasses import replace
 
 from nasflow.db import Store
 from nasflow.models import Candidate
 from nasflow.qbit import Torrent
+
+from .test_pipeline import cand
 
 
 def torrent(hash_="h1", name="Some.Release.2020"):
@@ -10,6 +13,29 @@ def torrent(hash_="h1", name="Some.Release.2020"):
         hash=hash_, name=name, content_path=f"/downloads/{name}", save_path="/downloads/",
         state="seeding", progress=1.0, completed_on=1700000000,
     )
+
+
+def torrent_for(hash_):
+    return torrent(hash_, hash_)
+
+
+def seed_states(s, states):
+    """Put each hash straight into the given state, skipping discovery's own tests."""
+    for hash_, state in states.items():
+        s.upsert_discovered(torrent_for(hash_))
+        s.set_state(hash_, state)
+
+
+def seed_completed(s, completed_on_by_hash):
+    for hash_, completed_on in completed_on_by_hash.items():
+        s.upsert_discovered(replace(torrent_for(hash_), completed_on=completed_on))
+        s.set_state(hash_, "pending")
+
+
+def seed_names(s, name_by_hash):
+    for hash_, name in name_by_hash.items():
+        s.upsert_discovered(torrent(hash_, name))
+        s.set_state(hash_, "pending")
 
 
 def candidate(tmdb_id=1, score=0.9):
@@ -191,3 +217,81 @@ def test_ping_returns_the_item_count(tmp_path):
     assert store.ping() == 0
     store.upsert_discovered(torrent())
     assert store.ping() == 1
+
+
+def test_pending_is_a_valid_state(tmp_path):
+    s = store(tmp_path)
+    s.upsert_discovered(torrent())
+    s.set_state("h1", "pending", reason="finished before nasflow started")
+    assert s.get("h1").state == "pending"
+
+
+def test_upsert_records_completed_on(tmp_path):
+    s = store(tmp_path)
+    s.upsert_discovered(replace(torrent_for("A"), completed_on=1700000000))
+    assert s.get("A").completed_on == 1700000000
+
+
+def test_set_scan_persists_guess_size_and_count(tmp_path):
+    s = store(tmp_path)
+    s.upsert_discovered(torrent())
+    s.set_scan("h1", "tv", 14, 63_000_000_000)
+    item = s.get("h1")
+    assert (item.kind, item.video_count, item.total_bytes) == ("tv", 14, 63_000_000_000)
+
+
+def test_video_count_is_none_until_scanned(tmp_path):
+    s = store(tmp_path)
+    s.upsert_discovered(torrent())
+    assert s.get("h1").video_count is None
+
+
+def test_clear_decision_forgets_the_answer_and_the_folder(tmp_path):
+    s = store(tmp_path)
+    s.upsert_discovered(torrent())
+    s.set_candidates("h1", [cand(1, "飞驰人生", "Pegasus", 2019, 0.95)])
+    s.set_resolution("h1", 1)
+    s.set_linked("h1", "/staging/Movies/飞驰人生 (2019)")
+    s.set_state("h1", "needs_you", reason="destination conflict", retry=True)
+    s.clear_decision("h1")
+    item = s.get("h1")
+    assert item.chosen_tmdb_id is None and item.dest_root is None
+    assert item.reason == "" and item.retry is False
+    assert s.get_candidates("h1") == []
+
+
+def test_counts_by_state_counts_only_states_present(tmp_path):
+    s = store(tmp_path)
+    seed_states(s, {"A": "pending", "B": "pending", "C": "done"})
+    assert s.counts_by_state() == {"pending": 2, "done": 1}
+
+
+def test_items_for_filters_by_state(tmp_path):
+    s = store(tmp_path)
+    seed_states(s, {"A": "pending", "B": "done"})
+    assert [i.hash for i in s.items_for(["pending"])] == ["A"]
+
+
+def test_items_for_with_no_states_returns_nothing(tmp_path):
+    s = store(tmp_path)
+    seed_states(s, {"A": "pending"})
+    assert s.items_for([]) == []
+
+
+def test_items_for_orders_newest_finished_first(tmp_path):
+    s = store(tmp_path)
+    seed_completed(s, {"old": 1600000000, "new": 1700000000})
+    assert [i.hash for i in s.items_for(["pending"])] == ["new", "old"]
+
+
+def test_items_for_matches_a_name_substring_case_insensitively(tmp_path):
+    s = store(tmp_path)
+    seed_names(s, {"A": "飞驰人生.Pegasus.2019.BluRay", "B": "Black.Mirror.S06"})
+    assert [i.hash for i in s.items_for(["pending"], "pegasus")] == ["A"]
+
+
+def test_items_for_treats_like_wildcards_literally(tmp_path):
+    s = store(tmp_path)
+    seed_names(s, {"A": "Some.Movie.2019", "B": "100%.Wolf.2020"})
+    assert [i.hash for i in s.items_for(["pending"], "%")] == ["B"]
+    assert [i.hash for i in s.items_for(["pending"], "_")] == []

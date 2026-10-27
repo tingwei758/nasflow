@@ -20,7 +20,9 @@ from .models import Candidate
 from .qbit import Torrent
 
 # The persisted vocabulary. The board maps these to its own column names.
-STATES = ("discovered", "identifying", "needs_you", "ready", "done", "ignored")
+# "pending" sits before "identifying": a human must send it into the pipeline
+# before anything else happens to it.
+STATES = ("discovered", "pending", "identifying", "needs_you", "ready", "done", "ignored")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -35,7 +37,10 @@ CREATE TABLE IF NOT EXISTS items (
     dest_root       TEXT,
     discovered_at   REAL NOT NULL,
     updated_at      REAL NOT NULL,
-    retry           INTEGER NOT NULL DEFAULT 0
+    retry           INTEGER NOT NULL DEFAULT 0,
+    video_count     INTEGER,
+    total_bytes     INTEGER NOT NULL DEFAULT 0,
+    completed_on    INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS flags (
     name TEXT PRIMARY KEY
@@ -45,6 +50,9 @@ CREATE TABLE IF NOT EXISTS flags (
 # Columns added after the first release, applied to existing databases on open.
 _MIGRATIONS = {
     "retry": "ALTER TABLE items ADD COLUMN retry INTEGER NOT NULL DEFAULT 0",
+    "video_count": "ALTER TABLE items ADD COLUMN video_count INTEGER",
+    "total_bytes": "ALTER TABLE items ADD COLUMN total_bytes INTEGER NOT NULL DEFAULT 0",
+    "completed_on": "ALTER TABLE items ADD COLUMN completed_on INTEGER NOT NULL DEFAULT 0",
 }
 
 
@@ -75,6 +83,11 @@ class Item:
     # A stop that can clear by itself (TMDB down, destination occupied) and is
     # retried by the next poll. Judgement stops wait for the human.
     retry: bool = False
+    # None until `set_scan` runs: the scan hasn't happened yet, which is a
+    # different fact from "the scan found zero video files".
+    video_count: int | None = None
+    total_bytes: int = 0
+    completed_on: int = 0
 
 
 class Store:
@@ -123,13 +136,14 @@ class Store:
             self._conn.execute(
                 """
                 INSERT INTO items (hash, name, content_path, state,
-                                   discovered_at, updated_at)
-                VALUES (?, ?, ?, 'discovered', ?, ?)
+                                   completed_on, discovered_at, updated_at)
+                VALUES (?, ?, ?, 'discovered', ?, ?, ?)
                 ON CONFLICT(hash) DO UPDATE SET
                     name = excluded.name,
-                    content_path = excluded.content_path
+                    content_path = excluded.content_path,
+                    completed_on = excluded.completed_on
                 """,
-                (torrent.hash, torrent.name, torrent.content_path, now, now),
+                (torrent.hash, torrent.name, torrent.content_path, torrent.completed_on, now, now),
             )
 
     @_locked
@@ -188,6 +202,29 @@ class Store:
             )
 
     @_locked
+    def set_scan(self, hash_: str, kind: str | None, video_count: int, total_bytes: int) -> None:
+        """Persist what the filesystem scan found, so `/api/torrents` never
+        has to touch the filesystem itself."""
+        with self._conn:
+            self._conn.execute(
+                """UPDATE items SET kind = ?, video_count = ?, total_bytes = ?,
+                   updated_at = ? WHERE hash = ?""",
+                (kind, video_count, total_bytes, time.time(), hash_),
+            )
+
+    @_locked
+    def clear_decision(self, hash_: str) -> None:
+        """Forget a prior answer, so the item can be re-sent through the
+        pipeline and asked about again from scratch."""
+        with self._conn:
+            self._conn.execute(
+                """UPDATE items SET chosen_tmdb_id = NULL, candidates_json = '[]',
+                   dest_root = NULL, reason = '', retry = 0, updated_at = ?
+                   WHERE hash = ?""",
+                (time.time(), hash_),
+            )
+
+    @_locked
     def get(self, hash_: str) -> Item | None:
         row = self._conn.execute("SELECT * FROM items WHERE hash = ?", (hash_,)).fetchone()
         return _to_item(row) if row else None
@@ -208,6 +245,30 @@ class Store:
         ).fetchall()
         return [_to_item(r) for r in rows]
 
+    @_locked
+    def counts_by_state(self) -> dict[str, int]:
+        """Badge counts for the triage page's filter tabs. States with no rows
+        are absent rather than zero, so the board doesn't render empty tabs."""
+        rows = self._conn.execute("SELECT state, count(*) AS n FROM items GROUP BY state")
+        return {row["state"]: row["n"] for row in rows}
+
+    @_locked
+    def items_for(self, states: list[str], q: str = "") -> list[Item]:
+        """The triage page's query: newest-finished-first within the given
+        states, optionally narrowed by a literal (non-wildcard) name search."""
+        if not states:
+            return []
+        placeholders = ",".join("?" for _ in states)
+        params: list[str] = list(states)
+        sql = f"SELECT * FROM items WHERE state IN ({placeholders})"
+        if q:
+            escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            sql += " AND name LIKE ? ESCAPE '\\'"
+            params.append(f"%{escaped}%")
+        sql += " ORDER BY completed_on DESC, discovered_at DESC"
+        rows = self._conn.execute(sql, params).fetchall()
+        return [_to_item(r) for r in rows]
+
 
 def _to_item(row: sqlite3.Row) -> Item:
     return Item(
@@ -222,4 +283,7 @@ def _to_item(row: sqlite3.Row) -> Item:
         discovered_at=row["discovered_at"],
         updated_at=row["updated_at"],
         retry=bool(row["retry"]),
+        video_count=row["video_count"],
+        total_bytes=row["total_bytes"],
+        completed_on=row["completed_on"],
     )
