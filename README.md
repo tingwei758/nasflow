@@ -26,8 +26,44 @@ Open `http://192.168.4.126:9987` (the address and port in `docker-compose.yml`).
 | Needs you | nasflow stopped. Click **Choose…** to see why, pick the right match (or search), check the exact paths it will create, then **Confirm & link**, or mark it **Not media** |
 | Ready to move | linked into staging, waiting for you to move it |
 
+A torrent nasflow hasn't decided about yet — most often the backlog it meets
+on its first run — has no column here at all; it's parked as **Awaiting
+decision** on the Torrents page below until you send or skip it.
+
 A card leaves the board once its folder is gone from staging, so there is
 nothing to mark as done.
+
+## The Torrents page
+
+A link next to **Board** opens **Torrents**: every torrent nasflow knows
+about, searchable, with four tabs — **Awaiting decision**, **Filed**,
+**Skipped**, **All**. A row that's in flight on the board (Downloaded,
+Identifying, Needs you, Ready to move) only shows up under **All**; the other
+three tabs are for torrents that have left the board. The board's nav link
+carries a count whenever something is awaiting a decision.
+
+Select rows (or **select all** in the current tab) and either **Send** or
+**Skip**:
+
+- **Send** puts a row through identify-and-link on the next poll, same as a
+  download finishing normally. It works from almost any state, including one
+  already **Filed** — if you change your mind about a title, send it again.
+  Sending forgets the old answer first, so nasflow asks again rather than
+  silently re-filing to the same place. If you pick the same title again it
+  re-files to the same folder, no conflict; if you pick a different one, the
+  new folder is created and the old one stays on disk in staging for you to
+  delete in File Station — nasflow has no way to warn you it might already be
+  in your library. Sending a large batch is identified one at a time by the
+  regular poll loop, so it takes a while and the board fills up gradually.
+- **Skip** settles a row as not wanted, now or later. It's refused for a row
+  that's **Ready to move**: its hardlinks are already in staging, and
+  skipping it would abandon a folder nothing else tracks. Move it, or send it
+  again instead.
+
+Either way, the decision is asked once and never again: restarting nasflow
+does not re-ask about a row you've already sent or skipped. The page doesn't
+refresh itself — that would wipe out a half-made selection — so use the
+**Refresh** button to see new arrivals; every action reloads the page for you.
 
 ## The lights
 
@@ -45,19 +81,25 @@ checks only report: nothing nasflow does depends on what they find.
 
 Some things to expect:
 
-- **The board starts empty.** The first time nasflow reaches qBittorrent, it
-  records everything already finished as done and leaves it alone. Only
-  downloads that finish after that are filed. To file the existing ones too, set
-  `skip_existing_on_first_run = false` before the first start. If qBittorrent
-  is still checking its torrents (as it does after a restart), nasflow waits
-  for it to finish first. A database that already has items is kept as it is.
+- **The board starts empty, but the backlog isn't skipped.** The first time
+  nasflow reaches qBittorrent, it parks every already-finished torrent as
+  **awaiting a decision** on the Torrents page below, filing nothing and
+  skipping nothing on its own. You decide each one from there. Downloads that
+  finish while nasflow is running go straight into identify-and-link as
+  normal; this first pass is only for torrents nasflow meets already
+  finished with no history. If qBittorrent is still checking or moving its
+  torrents (as it does after a restart), nasflow waits for it to finish
+  first. A database that already has items nasflow has acted on is left
+  exactly as it is.
 - **A card stops once and waits.** When nasflow stops because it isn't sure, it
   doesn't ask TMDB again until you act. It *does* retry stops that can clear
   on their own: TMDB being unreachable, or a destination already being taken.
 - **A second copy of something already in staging stops** with a destination
   conflict, because nasflow never overwrites. A 4K re-download is one example.
   Move the first copy to the library and the second one links on the next
-  poll.
+  poll. Sending the *same* title again from the Torrents page is not this
+  case: it re-files to the same folder without conflict, because the old
+  decision was forgotten first.
 - **Seasons from separate downloads share a show folder.** If Season 1 and
   Season 2 are both in staging, both cards stay in Ready until the show
   folder is gone. Move each `Season N` folder, or the whole show folder.
@@ -113,6 +155,23 @@ and your settings and database in its `data/` subfolder.
 
 To update, replace everything in `/volume1/docker/nasflow` **except `data/`**, then
 rebuild the project.
+
+### Redeploying over an older nasflow
+
+`data/config.toml` and `data/nasflow.db` both live in the bind mount, so they
+survive `docker rm` and an ordinary update leaves them alone. If you're
+redeploying onto this version for the first time, do two things to `data/`
+before you start it:
+
+- **Delete the `skip_existing_on_first_run` line from `config.toml`**, if it's
+  still there. That setting no longer exists, and `Config` refuses to start on
+  a key it doesn't recognise rather than silently ignoring it.
+- **Delete `nasflow.db`.** nasflow only parks a backlog for you to triage the
+  first time it finds a database with nothing in it (or nothing but an
+  interrupted backlog sweep). Keep the old database and it already tracks
+  items — including, under the previous version's behaviour, torrents marked
+  `done` without ever being filed — so the whole backlog pass is skipped and
+  nothing from before is offered to you on the Torrents page.
 
 ### Why one mount, and why it isn't read-only
 
