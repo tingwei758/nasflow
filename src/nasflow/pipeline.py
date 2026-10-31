@@ -189,12 +189,19 @@ class Pipeline:
         # filesystem, so the walk this item is already doing is where they have
         # to be recorded. A scan that cannot classify the content says nothing
         # new about it: keep the guess the row already carries.
-        self.store.set_scan(
-            hash_,
-            content.kind if content.kind != "unknown" else item.kind,
-            len(content.videos),
-            sum(video.size for video in content.videos),
-        )
+        #
+        # Nothing is recorded for a source that isn't there. `scan_content`
+        # reports a missing path as content with no videos, and writing that
+        # down would tell the page nasflow read the folder and found it empty,
+        # where it could not read it at all — two different rows there, and the
+        # triage sweep draws the same line (`_scan_for_triage`).
+        if source.exists():
+            self.store.set_scan(
+                hash_,
+                content.kind if content.kind != "unknown" else item.kind,
+                len(content.videos),
+                sum(video.size for video in content.videos),
+            )
 
         parsed = parse_release_name(item.name)
 

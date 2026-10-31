@@ -660,6 +660,22 @@ def test_filing_keeps_a_guess_a_later_scan_cannot_confirm(env):
     assert item.video_count == 0 and item.total_bytes == 0
 
 
+def test_filing_a_source_that_is_gone_records_no_scan_facts(env):
+    # "nasflow couldn't read it" and "nasflow read it and found nothing" are
+    # different rows on the Torrents page -- three dashes against 0 B / 0 --
+    # and a path that isn't there is the first of those. `scan_content` reports
+    # it as content with no videos, so only not recording keeps the row honest.
+    cfg, store, qbit, tmdb, downloads, staging = env
+    gone = Torrent("G", "Gone.2019.1080p", "/downloads/Gone.2019.1080p", "/downloads/",
+                   "seeding", 1.0, 0)
+    store.upsert_discovered(gone)  # sent by the owner; its folder has since left
+    qbit.torrents = [gone]
+    build(cfg, store, qbit, tmdb).poll_once()
+    item = store.get("G")
+    assert item.state == "needs_you" and item.reason  # it still stops, with a reason
+    assert item.video_count is None and item.total_bytes == 0
+
+
 # ---- the first-poll backlog pass: parked for a human, never filed unasked ----
 
 def test_first_poll_parks_existing_torrents_as_pending(untriaged):
