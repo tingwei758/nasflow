@@ -137,15 +137,34 @@ function renderBulkBar() {
 }
 
 function renderRows() {
-  rowsNode.replaceChildren(...lastRows.map(renderRow));
+  if (lastRows.length) {
+    rowsNode.replaceChildren(...lastRows.map(renderRow));
+  } else {
+    // Distinguish a settled tab (the good outcome) from a filter that matched nothing.
+    const text = filterText.trim() ? "No rows match your filter." : "Nothing here.";
+    rowsNode.replaceChildren(el("tr", {}, el("td", { class: "empty", colspan: 8 }, text)));
+  }
   renderBulkBar();
+}
+
+// Reasons are human sentences from the server ("unknown item", "is being
+// identified"); reading one back verbatim is more useful than a generic
+// failure, so this only summarises counts and groups identical reasons.
+function rejectionMessage(rejected) {
+  const counts = new Map();
+  for (const { reason } of rejected) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  const parts = [...counts].map(([reason, n]) => (n > 1 ? `${reason} (×${n})` : reason));
+  return `${rejected.length} not applied — ${parts.join(", ")}`;
 }
 
 async function act(hashes, fn) {
   try {
-    const { applied } = await fn(hashes);
+    const { applied, rejected } = await fn(hashes);
     applied.forEach((hash) => selected.delete(hash));
     await load();
+    // A 200 with a non-empty `rejected` is not success: a poll can move a row
+    // out from under a stale fetch between the click and the request landing.
+    if (rejected.length) setStatus(rejectionMessage(rejected), true);
   } catch (error) {
     // Keep the selection intact; the owner shouldn't have to re-pick a sweep.
     setStatus(`can't reach nasflow: ${error.message}`, true);
