@@ -4,7 +4,7 @@ from .test_pipeline import cand
 from .test_web_api import seed_needs_you
 
 STATIC = Path(__file__).resolve().parents[1] / "src/nasflow/web/static"
-MODULES = ("api.js", "board.js", "resolve.js", "dom.js")
+MODULES = ("api.js", "board.js", "resolve.js", "dom.js", "torrents.js")
 
 
 def test_index_served_at_root(api):
@@ -27,7 +27,7 @@ def test_index_loads_board_as_module(api):
 
 
 def test_only_api_js_calls_fetch():
-    for name in ("board.js", "resolve.js", "dom.js"):
+    for name in ("board.js", "resolve.js", "dom.js", "torrents.js"):
         assert "fetch(" not in (STATIC / name).read_text(encoding="utf-8"), name
 
 
@@ -118,3 +118,26 @@ def test_health_strip_is_grouped_not_announced(api):
     """A dot changing colour every few minutes is not worth interrupting for."""
     tag = next(line for line in api[0].get("/").text.splitlines() if 'id="health"' in line)
     assert 'role="group"' in tag and "aria-live" not in tag and 'role="status"' not in tag
+
+
+# ---- the Torrents page ------------------------------------------------------
+
+
+def test_torrents_page_is_served(api):
+    assert api[0].get("/torrents.html").status_code == 200
+
+
+def test_both_pages_link_to_each_other(api):
+    client = api[0]
+    assert "/torrents.html" in client.get("/").text
+    assert 'href="/"' in client.get("/torrents.html").text
+
+
+def test_torrents_page_loads_its_module(api):
+    assert 'src="/torrents.js"' in api[0].get("/torrents.html").text
+
+
+def test_tab_and_status_labels_are_not_hardcoded_in_js():
+    text = (STATIC / "torrents.js").read_text(encoding="utf-8")
+    for label in ("Awaiting decision", "Filed", "Skipped", "Ready to move", "Needs you"):
+        assert label not in text

@@ -1,0 +1,181 @@
+// The Torrents table: everything nasflow knows, searchable and bulk-triaged.
+// No interval poll here — re-rendering under a half-made selection would wipe
+// checkboxes out from under the owner's hand mid-sweep, so this page only
+// reloads on an explicit cause (load, tab, filter, action, Refresh).
+
+import { getCounts, getTorrents, sendTorrents, skipTorrents } from "./api.js";
+import { el, formatBytes } from "./dom.js";
+
+const FILTER_DEBOUNCE_MS = 300;
+
+const tabsNode = document.getElementById("tabs");
+const filterNode = document.getElementById("filter");
+const refreshNode = document.getElementById("refresh");
+const bulkbarNode = document.getElementById("bulkbar");
+const rowsNode = document.getElementById("rows");
+const statusNode = document.getElementById("status");
+
+let activeTab = "pending";
+let filterText = "";
+let selected = new Set();
+let lastRows = [];
+let lastCounts = [];
+let filterTimer = null;
+
+function setStatus(text, isError = false) {
+  statusNode.textContent = text;
+  statusNode.classList.toggle("error", isError);
+}
+
+function renderTabs(counts) {
+  tabsNode.replaceChildren(
+    ...counts.map(({ key, label, count }) =>
+      el(
+        "button",
+        {
+          type: "button",
+          class: `tab${key === activeTab ? " active" : ""}`,
+          role: "tab",
+          "aria-selected": key === activeTab ? "true" : "false",
+          onclick: () => {
+            if (key === activeTab) return;
+            activeTab = key;
+            selected.clear(); // a different tab is a different set of rows
+            load();
+          },
+        },
+        `${label} · ${count}`,
+      ),
+    ),
+  );
+}
+
+function toggleSelection(hash, isSelected) {
+  if (isSelected) selected.add(hash);
+  else selected.delete(hash);
+  renderRows(); // a local selection change, not a reason to re-fetch
+}
+
+function renderRow(row) {
+  const unscanned = row.video_count === null; // never scanned: an .iso, or a path that's gone
+  return el(
+    "tr",
+    {},
+    el(
+      "td",
+      {},
+      el("input", {
+        type: "checkbox",
+        checked: selected.has(row.hash) || undefined,
+        "aria-label": `Select ${row.name}`,
+        onchange: (event) => toggleSelection(row.hash, event.target.checked),
+      }),
+    ),
+    el(
+      "td",
+      { class: "name-cell" },
+      el("div", { class: "name" }, row.name),
+      row.dest_root &&
+        el(
+          "div",
+          { class: "note" },
+          "already linked in staging; if you pick a different title, the old folder stays for you to delete",
+        ),
+    ),
+    el("td", {}, unscanned ? "—" : row.kind ?? "—"),
+    el("td", {}, unscanned ? "—" : formatBytes(row.total_bytes)),
+    el("td", {}, unscanned ? "—" : row.video_count),
+    el("td", {}, new Date(row.completed_on * 1000).toLocaleDateString()),
+    el("td", { title: row.reason || undefined }, row.status_label),
+    el(
+      "td",
+      { class: "row-actions" },
+      el(
+        "button",
+        { class: "btn", type: "button", disabled: !row.can_send, onclick: () => act([row.hash], sendTorrents) },
+        "Send",
+      ),
+      el(
+        "button",
+        { class: "btn", type: "button", disabled: !row.can_skip, onclick: () => act([row.hash], skipTorrents) },
+        "Skip",
+      ),
+    ),
+  );
+}
+
+function renderBulkBar() {
+  const hashes = lastRows.map((row) => row.hash);
+  const allSelected = hashes.length > 0 && hashes.every((hash) => selected.has(hash));
+  bulkbarNode.replaceChildren(
+    el(
+      "label",
+      { class: "select-all" },
+      el("input", {
+        type: "checkbox",
+        checked: allSelected || undefined,
+        onchange: (event) => {
+          if (event.target.checked) hashes.forEach((hash) => selected.add(hash));
+          else hashes.forEach((hash) => selected.delete(hash));
+          renderRows();
+        },
+      }),
+      `Select all ${hashes.length} matching`,
+    ),
+    el("span", { class: "sel-count" }, `${selected.size} selected`),
+    el(
+      "button",
+      { class: "btn primary", type: "button", disabled: !selected.size, onclick: () => act([...selected], sendTorrents) },
+      "Send",
+    ),
+    el(
+      "button",
+      { class: "btn", type: "button", disabled: !selected.size, onclick: () => act([...selected], skipTorrents) },
+      "Skip",
+    ),
+  );
+}
+
+function renderRows() {
+  rowsNode.replaceChildren(...lastRows.map(renderRow));
+  renderBulkBar();
+}
+
+async function act(hashes, fn) {
+  try {
+    const { applied } = await fn(hashes);
+    applied.forEach((hash) => selected.delete(hash));
+    await load();
+  } catch (error) {
+    // Keep the selection intact; the owner shouldn't have to re-pick a sweep.
+    setStatus(`can't reach nasflow: ${error.message}`, true);
+  }
+}
+
+async function load() {
+  try {
+    const [rows, counts] = await Promise.all([getTorrents(activeTab, filterText), getCounts()]);
+    lastRows = rows;
+    lastCounts = counts;
+    renderTabs(counts);
+    renderRows();
+    setStatus(`updated ${new Date().toLocaleTimeString()}`);
+  } catch (error) {
+    // Keep showing the last good rows rather than blanking the table.
+    if (lastCounts.length) renderTabs(lastCounts);
+    renderRows();
+    setStatus(`can't reach nasflow: ${error.message}`, true);
+  }
+}
+
+filterNode.addEventListener("input", () => {
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(() => {
+    filterText = filterNode.value;
+    load();
+  }, FILTER_DEBOUNCE_MS);
+});
+
+refreshNode.addEventListener("click", () => load());
+
+load();
