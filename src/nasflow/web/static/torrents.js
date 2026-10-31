@@ -21,6 +21,7 @@ let selected = new Set();
 let lastRows = [];
 let lastCounts = [];
 let filterTimer = null;
+let opening = true;
 
 function setStatus(text, isError = false) {
   statusNode.textContent = text;
@@ -89,7 +90,9 @@ function renderRow(row) {
     el("td", {}, unscanned ? "—" : row.kind ?? "—"),
     el("td", {}, unscanned ? "—" : formatBytes(row.total_bytes)),
     el("td", {}, unscanned ? "—" : row.video_count),
-    el("td", {}, new Date(row.completed_on * 1000).toLocaleDateString()),
+    // No finish time — none was reported, or the row predates the column —
+    // reads as unknown rather than as 1/1/1970.
+    el("td", {}, row.completed_on ? new Date(row.completed_on * 1000).toLocaleDateString() : "—"),
     el("td", { title: row.reason || undefined }, row.status_label),
     el(
       "td",
@@ -178,6 +181,17 @@ async function act(hashes, fn) {
 async function load() {
   try {
     const [rows, counts] = await Promise.all([getTorrents(activeTab, filterText), getCounts()]);
+    if (opening) {
+      opening = false;
+      // On a settled install nothing is awaiting a decision and every row sits
+      // under All, so opening on an empty tab is a poor welcome. Only here, on
+      // the first load: skipping the last pending row must not yank the owner
+      // across tabs halfway through a sweep.
+      if (counts.some(({ key, count }) => key === activeTab && count === 0)) {
+        activeTab = "all";
+        return load();
+      }
+    }
     lastRows = rows;
     lastCounts = counts;
     renderTabs(counts);

@@ -43,12 +43,15 @@ three tabs are for torrents that have left the board. The board's nav link
 carries a count whenever something is awaiting a decision.
 
 Each row shows the release name, a movie/TV guess, size, file count, when it
-finished, and its status. A row nasflow couldn't read — an `.iso`, or a path
-that's gone — shows `—` for the guess, size, and count instead; that's your
-signal to skip it.
+finished, and its status. A torrent with no video file in it — an `.iso`, say,
+or a folder of PDFs — shows `—` for the guess and `0 B` / `0` for size and
+count: nasflow read it and found nothing to file. A row nasflow couldn't read
+at all, because its folder has moved or gone, shows `—` for all three. Either
+way, that's your signal to skip it.
 
-Select rows (or **select all** in the current tab) and either **Send** or
-**Skip**:
+Select rows (or tick **Select all N matching**, which covers every row the tab
+and the filter box match, not only the ones you've scrolled past) and either
+**Send** or **Skip**:
 
 - **Send** puts a row through identify-and-link on the next poll, same as a
   download finishing normally. It works from almost any state, including one
@@ -86,6 +89,11 @@ TMDB every 15, to be polite to someone else's API. The staging light also turns
 red when free space drops below `health_min_free_gb` (20 GB by default). The
 checks only report: nothing nasflow does depends on what they find.
 
+On a first run the polling light can go red for a while and then clear on its
+own: parking a few hundred torrents means walking a few hundred folders before
+that first poll finishes, and the light goes red when no poll has finished in
+the last few minutes.
+
 Some things to expect:
 
 - **The board starts empty, but the backlog isn't skipped.** The first time
@@ -105,8 +113,8 @@ Some things to expect:
   conflict, because nasflow never overwrites. A 4K re-download is one example.
   Move the first copy to the library and the second one links on the next
   poll. Sending the *same* title again from the Torrents page is not this
-  case: it re-files to the same folder without conflict, because the old
-  decision was forgotten first.
+  case: the destination is already a hardlink to that very file, which nasflow
+  takes as nothing to do, so it re-files to the same folder without conflict.
 - **Seasons from separate downloads share a show folder.** If Season 1 and
   Season 2 are both in staging, both cards stay in Ready until the show
   folder is gone. Move each `Season N` folder, or the whole show folder.

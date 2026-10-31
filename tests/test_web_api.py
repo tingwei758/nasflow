@@ -1,6 +1,8 @@
 import shutil
 
+from nasflow.db import STATES
 from nasflow.qbit import Torrent
+from nasflow.web.schemas import STATUS_LABELS
 
 from .test_pipeline import cand, make_junk, make_movie
 
@@ -199,6 +201,12 @@ def seed_ready(api) -> Torrent:
     tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.95)]}
     pipeline.poll_once()
     return t
+
+
+def test_every_state_has_a_status_label():
+    # the All tab serves every state in STATES, and the row builder looks each
+    # one's label up by key: an eighth state would 500 the tab, not render odd
+    assert set(STATUS_LABELS) == set(STATES)
 
 
 def test_torrents_defaults_to_the_pending_tab(triage_api):
