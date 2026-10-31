@@ -18,7 +18,7 @@ def torrent(hash_, progress=1.0, state="seeding", name="Some.Release.2020"):
         "save_path": "/downloads/",
         "state": state,
         "progress": progress,
-        "completed_on": 1700000000,
+        "completion_on": 1700000000,
     }
 
 
@@ -110,6 +110,26 @@ def test_torrent_fields_are_carried_through(client):
         assert t.hash == "abc"
         assert t.name == "黑镜.Black.Mirror.S06"
         assert t.content_path == "/downloads/黑镜.Black.Mirror.S06"
+        assert t.completed_on == 1700000000
+
+
+def test_the_legacy_completed_on_spelling_still_parses(client):
+    raw = torrent("a")
+    raw["completed_on"] = raw.pop("completion_on")
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(LOGIN).respond(200, text="Ok.")
+        mock.get(INFO).respond(200, json=[raw])
+        assert client.completed_torrents()[0].completed_on == 1700000000
+
+
+def test_a_torrent_with_no_finish_time_reads_as_zero(client):
+    absent = torrent("a")
+    absent.pop("completion_on")
+    null = {**torrent("b"), "completion_on": None}
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(LOGIN).respond(200, text="Ok.")
+        mock.get(INFO).respond(200, json=[absent, null])
+        assert [t.completed_on for t in client.completed_torrents()] == [0, 0]
 
 
 def test_password_never_appears_in_exception_text(client):

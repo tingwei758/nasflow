@@ -141,3 +141,13 @@ def test_tab_and_status_labels_are_not_hardcoded_in_js():
     text = (STATIC / "torrents.js").read_text(encoding="utf-8")
     for label in ("Awaiting decision", "Filed", "Skipped", "Ready to move", "Needs you"):
         assert label not in text
+
+
+def test_the_in_staging_note_is_guarded_by_the_ready_state():
+    """`dest_root` outlives staging: a settled row's folder has left, which is
+    what settled it. So the "in staging" sentence must sit behind a state
+    check, not behind `dest_root` alone.
+    """
+    lines = (STATIC / "torrents.js").read_text(encoding="utf-8").splitlines()
+    claim = next(i for i, line in enumerate(lines) if "already linked in staging" in line)
+    assert 'row.status === "ready"' in lines[claim - 1]

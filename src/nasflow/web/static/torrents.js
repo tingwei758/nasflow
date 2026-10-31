@@ -75,11 +75,15 @@ function renderRow(row) {
       "td",
       { class: "name-cell" },
       el("div", { class: "name" }, row.name),
+      // `dest_root` outlives staging: a row is settled precisely because its
+      // folder left, so only a Ready row still has one there to talk about.
       row.dest_root &&
         el(
           "div",
           { class: "note" },
-          "already linked in staging; if you pick a different title, the old folder stays for you to delete",
+          row.status === "ready"
+            ? "already linked in staging; if you pick a different title, the old folder stays for you to delete"
+            : "the copy you moved out of staging stays wherever you put it; if you pick a different title, it's yours to delete — nasflow can't see your library",
         ),
     ),
     el("td", {}, unscanned ? "—" : row.kind ?? "—"),

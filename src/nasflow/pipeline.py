@@ -178,8 +178,16 @@ class Pipeline:
             return
 
         content = scan_content(source, self.cfg.media)
-        if content.kind != "unknown":
-            self.store.set_kind(hash_, content.kind)
+        # The Torrents page reads these from the database and never walks the
+        # filesystem, so the walk this item is already doing is where they have
+        # to be recorded. A scan that cannot classify the content says nothing
+        # new about it: keep the guess the row already carries.
+        self.store.set_scan(
+            hash_,
+            content.kind if content.kind != "unknown" else item.kind,
+            len(content.videos),
+            sum(video.size for video in content.videos),
+        )
 
         parsed = parse_release_name(item.name)
 

@@ -633,6 +633,33 @@ def test_unexpected_error_text_never_carries_a_secret(env):
     assert "RuntimeError" in reason
 
 
+def test_filing_a_torrent_records_what_the_scan_saw(env):
+    # The Torrents page reads the guess, size and count from the database, so
+    # a filed row that never recorded them renders as a row nasflow could not
+    # read -- which is what the Filed tab, the re-push surface, is made of.
+    cfg, store, qbit, tmdb, downloads, staging = env
+    t = make_season(downloads, BM_S06, episodes=3)
+    qbit.torrents = [t]
+    tmdb.results = {"Black Mirror": [cand(2, "黑镜", "Black Mirror", 2011, 0.96, "tv")]}
+    build(cfg, store, qbit, tmdb).poll_once()
+    item = store.get(t.hash)
+    assert item.state == "ready" and item.kind == "tv"
+    assert item.video_count == 3
+    assert item.total_bytes == sum(p.stat().st_size for p in (downloads / BM_S06).iterdir())
+
+
+def test_filing_keeps_a_guess_a_later_scan_cannot_confirm(env):
+    cfg, store, qbit, tmdb, downloads, staging = env
+    t = make_junk(downloads, JUNK)
+    store.upsert_discovered(t)
+    store.set_scan(t.hash, "movie", 1, 8_000_000_000)  # what triage saw
+    qbit.torrents = [t]
+    build(cfg, store, qbit, tmdb).poll_once()
+    item = store.get(t.hash)
+    assert item.kind == "movie"  # a scan finding no video says nothing new
+    assert item.video_count == 0 and item.total_bytes == 0
+
+
 # ---- the first-poll backlog pass: parked for a human, never filed unasked ----
 
 def test_first_poll_parks_existing_torrents_as_pending(untriaged):
