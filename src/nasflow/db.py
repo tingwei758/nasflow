@@ -151,13 +151,15 @@ class Store:
         """Record a torrent as awaiting the owner's decision, in one commit.
 
         Recording it and then setting the state would be two commits, and a
-        hard stop in the gap leaves a durable `discovered` row that the next
-        start reads as an already-triaged database.
+        hard stop in the gap leaves a durable `discovered` row — which the
+        resuming sweep then leaves alone, as it must, and the poll after it
+        files without anyone ever having been asked.
 
-        Forcing `state = 'pending'` on conflict would clobber a decision
-        anywhere else; it is safe here because the backlog pass is the only
-        caller and runs only while every row already present is `pending` or
-        the `discovered` leftover of an interrupted sweep.
+        A row that already exists is left exactly as it is. By the time a sweep
+        meets one it is either already parked or carries a decision the owner
+        made while that sweep ran, and overwriting the second of those is the
+        worst thing this feature can do — so it is refused here and not merely
+        avoided by the caller.
         """
         now = time.time()
         with self._conn:
@@ -166,13 +168,7 @@ class Store:
                 INSERT INTO items (hash, name, content_path, state, reason,
                                    completed_on, discovered_at, updated_at)
                 VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)
-                ON CONFLICT(hash) DO UPDATE SET
-                    name = excluded.name,
-                    content_path = excluded.content_path,
-                    state = 'pending',
-                    reason = excluded.reason,
-                    completed_on = excluded.completed_on,
-                    updated_at = excluded.updated_at
+                ON CONFLICT(hash) DO NOTHING
                 """,
                 (
                     torrent.hash,

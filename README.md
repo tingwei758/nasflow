@@ -104,8 +104,10 @@ Some things to expect:
   normal; this first pass is only for torrents nasflow meets already
   finished with no history. If qBittorrent is still checking or moving its
   torrents (as it does after a restart), nasflow waits for it to finish
-  first. A database that already has items nasflow has acted on is left
-  exactly as it is.
+  first. If that first pass is cut short — a reboot, a `docker restart` — the
+  next start picks it up where it stopped, leaving every row it had already
+  parked or you had already decided alone. A database that already has items
+  in it is left exactly as it is.
 - **A card stops once and waits.** When nasflow stops because it isn't sure, it
   doesn't ask TMDB again until you act. It *does* retry stops that can clear
   on their own: TMDB being unreachable, or a destination already being taken.
@@ -181,12 +183,12 @@ before you start it:
 - **Delete the `skip_existing_on_first_run` line from `config.toml`**, if it's
   still there. That setting no longer exists, and `Config` refuses to start on
   a key it doesn't recognise rather than silently ignoring it.
-- **Delete `nasflow.db`.** nasflow only parks a backlog for you to triage the
-  first time it finds a database with nothing in it (or nothing but an
-  interrupted backlog sweep). Keep the old database and it already tracks
-  items — including, under the previous version's behaviour, torrents marked
-  `done` without ever being filed — so the whole backlog pass is skipped and
-  nothing from before is offered to you on the Torrents page.
+- **Delete `nasflow.db`.** nasflow only parks a backlog for you to triage when
+  it finds a database with nothing in it, or one whose first pass it never
+  finished. Keep the old database and it already tracks items — including,
+  under the previous version's behaviour, torrents marked `done` without ever
+  being filed — so the whole backlog pass is skipped and nothing from before
+  is offered to you on the Torrents page.
 
 ### Why one mount, and why it isn't read-only
 

@@ -34,6 +34,13 @@ log = logging.getLogger(__name__)
 # finished, for a human to triage.
 BACKLOG_FLAG = "backlog_marked"
 
+# Set at the moment that sweep begins. Together the two flags say which of the
+# three things a flagless-`BACKLOG_FLAG` database is: never triaged, mid-sweep,
+# or already done. The row states cannot say it — the owner can decide a row
+# while the sweep is still running, and one `ignored` row with no `pending`
+# left beside it is indistinguishable from a database written before triage.
+BACKLOG_STARTED = "backlog_started"
+
 # States the poll loop leaves alone. Three of them are outcomes nasflow has
 # reached; "pending" is the opposite — nothing has happened to it yet, and
 # nothing may until a human sends it.
@@ -219,14 +226,16 @@ class Pipeline:
         nothing while qBittorrent is still checking or moving torrents, because
         those are missing from `torrents` and would otherwise be met on a later
         poll as new, and filed without ever being asked about.
+
+        Resumable, because a sweep of a few hundred folders is long enough to
+        be interrupted: with BACKLOG_STARTED set and BACKLOG_FLAG not, the
+        sweep begins again and skips the rows it already reached.
         """
-        if any(state not in ("pending", "discovered") for state in self.store.counts_by_state()):
-            # Any other state carries a real state and a human decision that
-            # must not be overwritten. "pending" and "discovered" do not: with
-            # the flag unset they are what an interrupted sweep leaves behind,
-            # and in a database written before triage existed the owner was
-            # never asked about them either. The pass carries on with those
-            # instead of short-circuiting and handing the rest to the filer.
+        if not self.store.get_flag(BACKLOG_STARTED) and self.store.counts_by_state():
+            # Rows but no sweep ever started: this database predates triage,
+            # so every row in it carries a state nasflow reached and a decision
+            # the owner may have made. Nothing here was parked, and nothing is.
+            self.store.set_flag(BACKLOG_STARTED)
             self.store.set_flag(BACKLOG_FLAG)
             log.info("database already tracks items: no backlog to triage")
             return
@@ -240,18 +249,27 @@ class Pipeline:
             log.info("first run: qBittorrent is still checking torrents; the backlog pass waits")
             return
 
+        # Its own commit, before the first park: a hard stop from here on must
+        # leave behind the fact that a sweep was under way, because no set of
+        # row states can be read back as "this one was interrupted".
+        self.store.set_flag(BACKLOG_STARTED)
         for torrent in torrents:
             # Locked per torrent, not for the whole sweep: a few hundred
             # filesystem walks must not hold the board's threads out.
             with self._lock:
-                # One commit, and it lands the row already pending: whatever a
-                # hard stop interrupts — the scan below, or the sweep's next
-                # torrent — no row is ever left in a state that would tell the
-                # next start this database had already been triaged.
+                if self.store.get(torrent.hash) is not None:
+                    # A row this sweep already parked, or one the owner decided
+                    # between two of its folder walks. Either way it has been
+                    # accounted for, and re-parking it would ask a second time
+                    # or throw their decision away.
+                    continue
                 self.store.park_pending(torrent, reason="finished before nasflow started")
                 self._scan_for_triage(torrent)
         self.store.set_flag(BACKLOG_FLAG)
-        log.info("first run: %d already-finished torrents await your decision", len(torrents))
+        # Counted from the rows, not from `torrents`: a resumed sweep sees
+        # torrents it parked last time and ones the owner has since decided.
+        waiting = self.store.counts_by_state().get("pending", 0)
+        log.info("first run: %d already-finished torrents await your decision", waiting)
 
     def _scan_for_triage(self, torrent) -> None:
         """Record the guess, size and video count the Torrents page shows, once,

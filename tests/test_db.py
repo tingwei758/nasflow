@@ -234,11 +234,18 @@ def test_park_pending_records_a_row_already_pending(tmp_path):
     assert item.name == "Some.Release.2020" and item.completed_on == 1700000000
 
 
-def test_park_pending_reclaims_a_row_a_sweep_left_discovered(tmp_path):
+def test_park_pending_leaves_an_existing_row_exactly_as_it_was(tmp_path):
+    # A sweep only meets a row that already exists if it parked it itself or
+    # the owner decided it mid-sweep, and re-parking the second would throw
+    # their decision away. The row wins, in the SQL and not only in the caller.
     s = store(tmp_path)
     s.upsert_discovered(torrent())
+    s.set_state("h1", "ignored", reason="skipped by you")
+    s.set_resolution("h1", 72113)
     s.park_pending(torrent(), "finished before nasflow started")
-    assert s.get("h1").state == "pending"
+    item = s.get("h1")
+    assert item.state == "ignored" and item.reason == "skipped by you"
+    assert item.chosen_tmdb_id == 72113
 
 
 def test_upsert_records_completed_on(tmp_path):
