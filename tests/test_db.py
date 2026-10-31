@@ -205,13 +205,6 @@ def test_flags_default_to_unset_and_persist(tmp_path):
     assert Store(tmp_path / "nasflow.db").get_flag("some_flag") is True
 
 
-def test_is_empty_until_an_item_is_recorded(tmp_path):
-    s = store(tmp_path)
-    assert s.is_empty() is True
-    s.upsert_discovered(torrent())
-    assert s.is_empty() is False
-
-
 def test_ping_returns_the_item_count(tmp_path):
     store = Store(tmp_path / "f.db")
     assert store.ping() == 0

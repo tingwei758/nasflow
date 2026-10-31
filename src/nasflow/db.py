@@ -120,10 +120,6 @@ class Store:
             self._conn.execute("INSERT OR IGNORE INTO flags (name) VALUES (?)", (name,))
 
     @_locked
-    def is_empty(self) -> bool:
-        return self._conn.execute("SELECT 1 FROM items LIMIT 1").fetchone() is None
-
-    @_locked
     def ping(self) -> int:
         """Item count, as a health probe: the file is open, readable, and sane."""
         return self._conn.execute("SELECT count(*) FROM items").fetchone()[0]
@@ -217,14 +213,6 @@ class Store:
             self._conn.execute(
                 "UPDATE items SET chosen_tmdb_id = ?, updated_at = ? WHERE hash = ?",
                 (tmdb_id, time.time(), hash_),
-            )
-
-    @_locked
-    def set_kind(self, hash_: str, kind: str) -> None:
-        with self._conn:
-            self._conn.execute(
-                "UPDATE items SET kind = ?, updated_at = ? WHERE hash = ?",
-                (kind, time.time(), hash_),
             )
 
     @_locked

@@ -148,6 +148,13 @@ def test_the_in_staging_note_is_guarded_by_the_ready_state():
     what settled it. So the "in staging" sentence must sit behind a state
     check, not behind `dest_root` alone.
     """
-    lines = (STATIC / "torrents.js").read_text(encoding="utf-8").splitlines()
-    claim = next(i for i, line in enumerate(lines) if "already linked in staging" in line)
-    assert 'row.status === "ready"' in lines[claim - 1]
+    text = (STATIC / "torrents.js").read_text(encoding="utf-8")
+    claim = text.index("already linked in staging")
+    marker = 'class: "note"'
+    guarded = text[text.rindex(marker, 0, claim) + len(marker) : claim]
+    # Read over the whole span rather than the line above, so that rewrapping
+    # the ternary cannot fail this: what is pinned is that the state check
+    # stands between the note element and the sentence, and that the sentence
+    # is the branch taken when it holds.
+    assert 'row.status === "ready"' in guarded
+    assert "?" in guarded.split('row.status === "ready"')[1]
