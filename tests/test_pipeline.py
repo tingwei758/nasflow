@@ -785,6 +785,42 @@ def test_an_interrupted_backlog_pass_carries_on_with_the_rest(untriaged):
     assert tmdb.searches == []
 
 
+def test_a_crash_mid_scan_still_leaves_its_row_pending(untriaged, monkeypatch):
+    # Stands in for a hard process stop (container restart, OOM kill, NAS
+    # reboot) landing inside the filesystem walk itself, which is where
+    # almost all of the sweep's wall-clock time goes. scan_content never
+    # raises in production (os.walk swallows errors), so this is not an
+    # exception-handling test -- raising here is only the available way to
+    # simulate "the sweep did not get past this torrent" in-process.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    crashing = make_movie(downloads, LONGMEN)
+    unswept = make_movie(downloads, PEGASUS)
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.99)]}
+    qbit.torrents = [crashing, unswept]
+
+    def crash(self, torrent):
+        raise RuntimeError("process died")
+
+    monkeypatch.setattr(Pipeline, "_scan_for_triage", crash)
+
+    p = build(cfg, store, qbit, tmdb)
+    with pytest.raises(RuntimeError):
+        p.poll_once()
+
+    # The row is pending from its second commit onward, before the walk runs.
+    assert store.get(crashing.hash).state == "pending"
+    assert store.get(unswept.hash) is None  # the sweep never reached it
+
+    monkeypatch.undo()  # the restarted process resumes with a working scan
+    p.poll_once()
+
+    assert store.get(unswept.hash).state == "pending"
+    assert store.get(crashing.hash).state == "pending"
+    assert store.get_flag(BACKLOG_FLAG) is True
+    assert not any(staging.rglob("*.mkv"))
+    assert tmdb.searches == []
+
+
 # ---- the two decisions: send into the pipeline, or skip for good ------------
 
 def test_send_resets_a_pending_row_and_the_next_poll_files_it(untriaged):

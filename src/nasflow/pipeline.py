@@ -235,10 +235,13 @@ class Pipeline:
             # filesystem walks must not hold the board's threads out.
             with self._lock:
                 self.store.upsert_discovered(torrent)
-                self._scan_for_triage(torrent)
+                # Pending before the scan, not after: the scan is where the
+                # sweep's wall-clock time goes, and a hard stop in that window
+                # must not leave the row in a non-pending state.
                 self.store.set_state(
                     torrent.hash, "pending", reason="finished before nasflow started"
                 )
+                self._scan_for_triage(torrent)
         self.store.set_flag(BACKLOG_FLAG)
         log.info("first run: %d already-finished torrents await your decision", len(torrents))
 
