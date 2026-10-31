@@ -139,6 +139,8 @@ def build_router(pipeline, store, cfg, health: HealthRegistry | None = None) -> 
         _require(hash_)
         try:
             found = pipeline.search(hash_, q)
+        except NotWaiting as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         except TmdbUnavailable as exc:
             raise HTTPException(status_code=503, detail=f"TMDB unavailable: {exc}") from exc
         return SearchOut(candidates=[CandidateOut(**_candidate_fields(c)) for c in found])

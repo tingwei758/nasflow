@@ -212,9 +212,11 @@ class Pipeline:
         those are missing from `torrents` and would otherwise be met on a later
         poll as new, and filed without ever being asked about.
         """
-        if not self.store.is_empty():
-            # This database already tracks items: its rows carry real states
-            # and human decisions that must not be overwritten.
+        if any(state != "pending" for state in self.store.counts_by_state()):
+            # A row in any state but "pending" carries a real state and a human
+            # decision that must not be overwritten. A database holding nothing
+            # but "pending" rows is an interrupted sweep, not a triaged one: the
+            # pass carries on with it instead of short-circuiting.
             self.store.set_flag(BACKLOG_FLAG)
             log.info("database already tracks items: no backlog to triage")
             return
@@ -294,6 +296,10 @@ class Pipeline:
         item = self.store.get(hash_)
         if item is None:
             return []
+        if item.state == "pending":
+            # Awaiting triage, not yet a human's decision to make: no TMDB
+            # request may be spent on it.
+            raise NotWaiting(f"item is {item.state}, not waiting for you")
         parsed = replace(parse_release_name(item.name), title_en=query, title_zh=None)
         found = self.tmdb.search(parsed, item.kind or "movie")
         self.store.set_candidates(hash_, found)

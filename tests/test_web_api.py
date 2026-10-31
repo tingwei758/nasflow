@@ -78,6 +78,15 @@ def test_manual_search_unknown_hash_returns_404(api):
     assert client.get("/api/items/nope/search", params={"q": "x"}).status_code == 404
 
 
+def test_manual_search_of_a_pending_row_returns_409(api):
+    client, pipeline, store, qbit, tmdb, downloads, staging = api
+    t = make_movie(downloads, PEGASUS)
+    store.upsert_discovered(t)
+    store.set_state(t.hash, "pending", reason="finished before nasflow started")
+    assert client.get(f"/api/items/{t.hash}/search", params={"q": "x"}).status_code == 409
+    assert tmdb.searches == []
+
+
 def test_board_never_exposes_secrets(api):
     client = api[0]
     seed_needs_you(api)
