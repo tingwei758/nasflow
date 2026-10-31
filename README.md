@@ -42,6 +42,11 @@ Identifying, Needs you, Ready to move) only shows up under **All**; the other
 three tabs are for torrents that have left the board. The board's nav link
 carries a count whenever something is awaiting a decision.
 
+Each row shows the release name, a movie/TV guess, size, file count, when it
+finished, and its status. A row nasflow couldn't read — an `.iso`, or a path
+that's gone — shows `—` for the guess, size, and count instead; that's your
+signal to skip it.
+
 Select rows (or **select all** in the current tab) and either **Send** or
 **Skip**:
 
@@ -51,10 +56,12 @@ Select rows (or **select all** in the current tab) and either **Send** or
   Sending forgets the old answer first, so nasflow asks again rather than
   silently re-filing to the same place. If you pick the same title again it
   re-files to the same folder, no conflict; if you pick a different one, the
-  new folder is created and the old one stays on disk in staging for you to
-  delete in File Station — nasflow has no way to warn you it might already be
-  in your library. Sending a large batch is identified one at a time by the
-  regular poll loop, so it takes a while and the board fills up gradually.
+  old copy is left wherever you last left it — still in staging if you hadn't
+  moved it yet, already in the library if you had — for you to delete
+  yourself. nasflow can't see your library, so it can't warn you that a
+  duplicate might already be there. Sending a large batch is identified one
+  at a time by the regular poll loop, so it takes a while and the board fills
+  up gradually.
 - **Skip** settles a row as not wanted, now or later. It's refused for a row
   that's **Ready to move**: its hardlinks are already in staging, and
   skipping it would abandon a folder nothing else tracks. Move it, or send it
