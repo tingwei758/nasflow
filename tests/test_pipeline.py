@@ -915,6 +915,27 @@ def test_an_interrupted_backlog_pass_carries_on_with_the_rest(untriaged):
     assert tmdb.searches == []
 
 
+def test_a_resumed_sweep_scans_the_row_its_stop_caught_mid_park(untriaged):
+    # The row a hard stop caught between its park and its scan is parked but
+    # unscanned, and the page dashes an unscanned row as one nasflow could not
+    # read. Left that way it reads as "skip me" when the folder is fine, so a
+    # resumed sweep fills in the facts without touching the decision.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    caught = make_movie(downloads, LONGMEN)
+    store.set_flag(BACKLOG_STARTED)
+    store.park_pending(caught, reason="finished before nasflow started")
+    qbit.torrents = [caught]
+
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+
+    item = store.get(caught.hash)
+    assert item.state == "pending"
+    assert item.video_count == 1
+    assert item.total_bytes == 8_000_000_000
+    assert tmdb.searches == []
+
+
 def test_a_crash_mid_scan_still_leaves_its_row_pending(untriaged, monkeypatch):
     # Stands in for a hard process stop (container restart, OOM kill, NAS
     # reboot) landing inside the filesystem walk itself, which is where

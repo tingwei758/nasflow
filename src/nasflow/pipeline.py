@@ -264,11 +264,18 @@ class Pipeline:
             # Locked per torrent, not for the whole sweep: a few hundred
             # filesystem walks must not hold the board's threads out.
             with self._lock:
-                if self.store.get(torrent.hash) is not None:
+                parked = self.store.get(torrent.hash)
+                if parked is not None:
                     # A row this sweep already parked, or one the owner decided
                     # between two of its folder walks. Either way it has been
                     # accounted for, and re-parking it would ask a second time
-                    # or throw their decision away.
+                    # or throw their decision away. Only the facts the owner
+                    # judges by are worth filling in, and only while the row is
+                    # still waiting on them: a stop caught between a park and
+                    # its scan would otherwise leave a readable folder dashed
+                    # on the page as one nasflow could not read.
+                    if parked.state == "pending" and parked.video_count is None:
+                        self._scan_for_triage(torrent)
                     continue
                 self.store.park_pending(torrent, reason="finished before nasflow started")
                 self._scan_for_triage(torrent)
