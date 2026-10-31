@@ -226,6 +226,21 @@ def test_pending_is_a_valid_state(tmp_path):
     assert s.get("h1").state == "pending"
 
 
+def test_park_pending_records_a_row_already_pending(tmp_path):
+    s = store(tmp_path)
+    s.park_pending(torrent(), "finished before nasflow started")
+    item = s.get("h1")
+    assert item.state == "pending" and item.reason == "finished before nasflow started"
+    assert item.name == "Some.Release.2020" and item.completed_on == 1700000000
+
+
+def test_park_pending_reclaims_a_row_a_sweep_left_discovered(tmp_path):
+    s = store(tmp_path)
+    s.upsert_discovered(torrent())
+    s.park_pending(torrent(), "finished before nasflow started")
+    assert s.get("h1").state == "pending"
+
+
 def test_upsert_records_completed_on(tmp_path):
     s = store(tmp_path)
     s.upsert_discovered(replace(torrent_for("A"), completed_on=1700000000))

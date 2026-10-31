@@ -212,11 +212,13 @@ class Pipeline:
         those are missing from `torrents` and would otherwise be met on a later
         poll as new, and filed without ever being asked about.
         """
-        if any(state != "pending" for state in self.store.counts_by_state()):
-            # A row in any state but "pending" carries a real state and a human
-            # decision that must not be overwritten. A database holding nothing
-            # but "pending" rows is an interrupted sweep, not a triaged one: the
-            # pass carries on with it instead of short-circuiting.
+        if any(state not in ("pending", "discovered") for state in self.store.counts_by_state()):
+            # Any other state carries a real state and a human decision that
+            # must not be overwritten. "pending" and "discovered" do not: with
+            # the flag unset they are what an interrupted sweep leaves behind,
+            # and in a database written before triage existed the owner was
+            # never asked about them either. The pass carries on with those
+            # instead of short-circuiting and handing the rest to the filer.
             self.store.set_flag(BACKLOG_FLAG)
             log.info("database already tracks items: no backlog to triage")
             return
@@ -234,13 +236,11 @@ class Pipeline:
             # Locked per torrent, not for the whole sweep: a few hundred
             # filesystem walks must not hold the board's threads out.
             with self._lock:
-                self.store.upsert_discovered(torrent)
-                # Pending before the scan, not after: the scan is where the
-                # sweep's wall-clock time goes, and a hard stop in that window
-                # must not leave the row in a non-pending state.
-                self.store.set_state(
-                    torrent.hash, "pending", reason="finished before nasflow started"
-                )
+                # One commit, and it lands the row already pending: whatever a
+                # hard stop interrupts — the scan below, or the sweep's next
+                # torrent — no row is ever left in a state that would tell the
+                # next start this database had already been triaged.
+                self.store.park_pending(torrent, reason="finished before nasflow started")
                 self._scan_for_triage(torrent)
         self.store.set_flag(BACKLOG_FLAG)
         log.info("first run: %d already-finished torrents await your decision", len(torrents))

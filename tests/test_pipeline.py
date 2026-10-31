@@ -744,12 +744,10 @@ def test_upgrading_an_existing_database_keeps_every_item_as_it_was(untriaged):
     assert store.get_flag(BACKLOG_FLAG) is True
 
 
-@pytest.mark.parametrize(
-    "state", ["discovered", "identifying", "needs_you", "ready", "done", "ignored"]
-)
+@pytest.mark.parametrize("state", ["identifying", "needs_you", "ready", "done", "ignored"])
 def test_a_database_holding_any_acted_on_row_is_left_alone(untriaged, state):
-    # every state but "pending" means nasflow has already done something with
-    # the row, so the pass marks nothing and files nothing
+    # these states mean nasflow has already done something with the row, so
+    # the pass marks nothing and files nothing
     cfg, store, qbit, tmdb, downloads, staging = untriaged
     existing = make_movie(downloads, LONGMEN)
     store.upsert_discovered(existing)
@@ -760,6 +758,21 @@ def test_a_database_holding_any_acted_on_row_is_left_alone(untriaged, state):
     assert store.get_flag(BACKLOG_FLAG) is True
     assert store.get(existing.hash).state == state
     assert store.get(newcomer.hash) is None  # the pass marked nothing
+
+
+def test_a_flagless_database_holding_a_discovered_row_is_swept(untriaged):
+    # With the flag unset, "discovered" has no producer but an interrupted
+    # sweep -- and in a database written before triage existed the owner was
+    # never asked about that row either. Parking it is right both times.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    leftover = make_movie(downloads, LONGMEN)
+    store.upsert_discovered(leftover)
+    newcomer = make_movie(downloads, PEGASUS)
+    qbit.torrents = [leftover, newcomer]
+    build(cfg, store, qbit, tmdb).poll_once()
+    assert store.get_flag(BACKLOG_FLAG) is True
+    assert store.get(leftover.hash).state == "pending"
+    assert store.get(newcomer.hash).state == "pending"
 
 
 def test_an_interrupted_backlog_pass_carries_on_with_the_rest(untriaged):
@@ -807,7 +820,7 @@ def test_a_crash_mid_scan_still_leaves_its_row_pending(untriaged, monkeypatch):
     with pytest.raises(RuntimeError):
         p.poll_once()
 
-    # The row is pending from its second commit onward, before the walk runs.
+    # The park is a single commit, and it runs before the walk.
     assert store.get(crashing.hash).state == "pending"
     assert store.get(unswept.hash) is None  # the sweep never reached it
 
@@ -819,6 +832,49 @@ def test_a_crash_mid_scan_still_leaves_its_row_pending(untriaged, monkeypatch):
     assert store.get_flag(BACKLOG_FLAG) is True
     assert not any(staging.rglob("*.mkv"))
     assert tmdb.searches == []
+
+
+def test_a_hard_stop_cannot_leave_a_backlog_row_half_parked(untriaged, monkeypatch):
+    # The sweep parks a row in one statement. Recording it as "discovered" and
+    # then updating it to "pending" would be two commits, and a hard stop in
+    # the gap leaves a durable "discovered" row behind; refusing `set_state`
+    # stands in for dying there.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    old = make_movie(downloads, PEGASUS)
+    qbit.torrents = [old]
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the backlog pass must park a row in one statement")
+
+    monkeypatch.setattr(Store, "set_state", refuse)
+    build(cfg, store, qbit, tmdb).poll_once()
+
+    assert store.get(old.hash).state == "pending"
+
+
+def test_a_sweep_aborted_mid_park_hands_nothing_to_the_auto_filer(untriaged):
+    # The composed failure, and the worst one this feature can have: a hard
+    # stop leaves one durable "discovered" row, the next start reads that as a
+    # database it has already triaged, and every torrent the sweep never
+    # reached is identified and linked into staging without being asked about.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    aborted = make_movie(downloads, LONGMEN)
+    store.upsert_discovered(aborted)  # all the aborted sweep got to write
+    pegasus = make_movie(downloads, PEGASUS)
+    mirror = make_season(downloads, BM_S06)
+    tmdb.results = {
+        "Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.99)],
+        "Black Mirror": [cand(2, "黑镜", "Black Mirror", 2011, 0.96, "tv")],
+    }
+    qbit.torrents = [aborted, pegasus, mirror]
+
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    p.poll_once()  # the restart that used to file the whole remaining backlog
+
+    assert [store.get(t.hash).state for t in qbit.torrents] == ["pending"] * 3
+    assert tmdb.searches == []  # nothing was identified
+    assert not any(staging.rglob("*.mkv"))  # and nothing was filed
 
 
 # ---- the two decisions: send into the pipeline, or skip for good ------------

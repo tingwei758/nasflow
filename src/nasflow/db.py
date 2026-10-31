@@ -147,6 +147,45 @@ class Store:
             )
 
     @_locked
+    def park_pending(self, torrent: Torrent, reason: str) -> None:
+        """Record a torrent as awaiting the owner's decision, in one commit.
+
+        Recording it and then setting the state would be two commits, and a
+        hard stop in the gap leaves a durable `discovered` row that the next
+        start reads as an already-triaged database.
+
+        Forcing `state = 'pending'` on conflict would clobber a decision
+        anywhere else; it is safe here because the backlog pass is the only
+        caller and runs only while every row already present is `pending` or
+        the `discovered` leftover of an interrupted sweep.
+        """
+        now = time.time()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO items (hash, name, content_path, state, reason,
+                                   completed_on, discovered_at, updated_at)
+                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)
+                ON CONFLICT(hash) DO UPDATE SET
+                    name = excluded.name,
+                    content_path = excluded.content_path,
+                    state = 'pending',
+                    reason = excluded.reason,
+                    completed_on = excluded.completed_on,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    torrent.hash,
+                    torrent.name,
+                    torrent.content_path,
+                    reason,
+                    torrent.completed_on,
+                    now,
+                    now,
+                ),
+            )
+
+    @_locked
     def set_state(
         self, hash_: str, state: str, reason: str | None = None, retry: bool = False
     ) -> None:
