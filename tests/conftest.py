@@ -55,3 +55,24 @@ def api(web_cfg, web_pipeline, health):
         web_cfg.downloads_root,
         web_cfg.staging_root,
     )
+
+
+@pytest.fixture
+def triage_api(web_cfg):
+    """`api` over a store that has never run the backlog pass.
+
+    `web_pipeline` sets BACKLOG_FLAG so the board tests never see a backlog
+    sweep; the triage tests need exactly the opposite starting point.
+    """
+    store = Store(web_cfg.db_path)
+    pipeline = Pipeline(web_cfg, store, FakeQbit(), FakeTmdb())
+    client = TestClient(create_app(pipeline, store, web_cfg))
+    return (
+        client,
+        pipeline,
+        store,
+        pipeline.qbit,
+        pipeline.tmdb,
+        web_cfg.downloads_root,
+        web_cfg.staging_root,
+    )

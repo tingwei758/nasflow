@@ -1,3 +1,5 @@
+import shutil
+
 from nasflow.qbit import Torrent
 
 from .test_pipeline import cand, make_junk, make_movie
@@ -174,3 +176,119 @@ def test_health_exposes_no_secret(api, health):
 def test_health_labels_come_from_the_server(api):
     labels = [c["label"] for c in api[0].get("/api/health").json()["checks"]]
     assert "qBittorrent" in labels and "TMDB" in labels
+
+
+# ---- the Torrents page: pending rows, tab counts, send/skip -----------------
+
+
+def seed_pending(api) -> Torrent:
+    """A fresh install meeting one finished torrent: the backlog pass parks it."""
+    client, pipeline, store, qbit, tmdb, downloads, staging = api
+    t = make_movie(downloads, PEGASUS)
+    qbit.torrents = [t]
+    pipeline.poll_once()
+    return t
+
+
+def seed_ready(api) -> Torrent:
+    """A fresh install whose backlog pass has already run, with a filed item."""
+    client, pipeline, store, qbit, tmdb, downloads, staging = api
+    pipeline.poll_once()  # nothing finished yet: marks the (empty) backlog
+    t = make_movie(downloads, PEGASUS)
+    qbit.torrents = [t]
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.95)]}
+    pipeline.poll_once()
+    return t
+
+
+def test_torrents_defaults_to_the_pending_tab(triage_api):
+    client = triage_api[0]
+    t = seed_pending(triage_api)
+    rows = client.get("/api/torrents").json()
+    assert [row["hash"] for row in rows] == [t.hash]
+
+
+def test_a_pending_row_carries_its_guess_size_and_count(triage_api):
+    client = triage_api[0]
+    seed_pending(triage_api)
+    row = client.get("/api/torrents").json()[0]
+    assert row["kind"] == "movie" and row["video_count"] == 1 and row["total_bytes"] > 0
+    assert row["status"] == "pending" and row["status_label"] == "Awaiting decision"
+    assert row["can_send"] is True and row["can_skip"] is True
+
+
+def test_counts_are_returned_in_tab_order_with_labels(triage_api):
+    client = triage_api[0]
+    seed_pending(triage_api)
+    body = client.get("/api/counts").json()
+    assert [c["key"] for c in body] == ["pending", "filed", "skipped", "all"]
+    assert [c["label"] for c in body][0] == "Awaiting decision"
+    counted = {c["key"]: c["count"] for c in body}
+    assert counted == {"pending": 1, "filed": 0, "skipped": 0, "all": 1}
+
+
+def test_the_q_parameter_filters_by_name(triage_api):
+    client, pipeline, store, qbit, tmdb, downloads, staging = triage_api
+    qbit.torrents = [make_movie(downloads, PEGASUS), make_movie(downloads, LONGMEN)]
+    pipeline.poll_once()
+    rows = client.get("/api/torrents", params={"q": "飞驰"}).json()
+    assert [row["name"] for row in rows] == [PEGASUS]
+
+
+def test_an_unknown_tab_is_a_404(triage_api):
+    client = triage_api[0]
+    assert client.get("/api/torrents", params={"status": "bogus"}).status_code == 404
+
+
+def test_board_items_appear_only_under_all(triage_api):
+    client, pipeline, store, qbit, tmdb, downloads, staging = triage_api
+    pipeline.poll_once()  # nothing finished yet: marks the (empty) backlog
+    t = make_movie(downloads, LONGMEN)
+    qbit.torrents = [t]
+    tmdb.results = {"龙门飞甲": [cand(72113, "龙门飞甲", "Dragon Gate", 2011, 0.94)]}
+    pipeline.poll_once()
+    assert store.get(t.hash).state == "needs_you"
+    assert client.get("/api/torrents", params={"status": "pending"}).json() == []
+    assert len(client.get("/api/torrents", params={"status": "all"}).json()) == 1
+
+
+def test_a_ready_row_cannot_be_skipped(triage_api):
+    client, pipeline, store, qbit, tmdb, downloads, staging = triage_api
+    t = seed_ready(triage_api)
+    assert store.get(t.hash).state == "ready"
+    rows = client.get("/api/torrents", params={"status": "all"}).json()
+    row = next(r for r in rows if r["hash"] == t.hash)
+    assert row["can_send"] is True and row["can_skip"] is False
+
+
+def test_send_returns_what_it_applied_and_what_it_refused(triage_api):
+    client = triage_api[0]
+    t = seed_pending(triage_api)
+    body = client.post("/api/torrents/send", json={"hashes": [t.hash, "nope"]}).json()
+    assert body["applied"] == [t.hash]
+    assert body["rejected"] == [{"hash": "nope", "reason": "unknown item"}]
+
+
+def test_skip_moves_a_pending_row_to_the_skipped_tab(triage_api):
+    client = triage_api[0]
+    t = seed_pending(triage_api)
+    body = client.post("/api/torrents/skip", json={"hashes": [t.hash]}).json()
+    assert body == {"applied": [t.hash], "rejected": []}
+    assert client.get("/api/torrents", params={"status": "pending"}).json() == []
+    skipped = client.get("/api/torrents", params={"status": "skipped"}).json()
+    assert [row["hash"] for row in skipped] == [t.hash]
+
+
+def test_an_empty_hash_list_is_a_200_with_nothing_applied(triage_api):
+    client = triage_api[0]
+    response = client.post("/api/torrents/send", json={"hashes": []})
+    assert response.status_code == 200
+    assert response.json() == {"applied": [], "rejected": []}
+
+
+def test_torrents_needs_no_filesystem(triage_api):
+    # the rows are a database read; a vanished downloads folder must not 500
+    client, pipeline, store, qbit, tmdb, downloads, staging = triage_api
+    seed_pending(triage_api)
+    shutil.rmtree(downloads)
+    assert client.get("/api/torrents").status_code == 200
