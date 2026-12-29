@@ -12,7 +12,7 @@ import functools
 import logging
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .config import Config
@@ -30,15 +30,68 @@ from .tmdb import TmdbUnavailable
 
 log = logging.getLogger(__name__)
 
-# Set once the first successful poll has recorded what was already finished.
-_BASELINE_FLAG = "baseline_taken"
+# Set once the first poll has parked everything qBittorrent had already
+# finished, for a human to triage.
+BACKLOG_FLAG = "backlog_marked"
 
-# States that mean "nasflow is finished with this, leave it alone".
-_SETTLED = frozenset({"ready", "done", "ignored"})
+# Set at the moment that sweep begins. Together the two flags say which of the
+# three things a flagless-`BACKLOG_FLAG` database is: never triaged, mid-sweep,
+# or already done. The row states cannot say it — the owner can decide a row
+# while the sweep is still running, and one `ignored` row with no `pending`
+# left beside it is indistinguishable from a database written before triage.
+BACKLOG_STARTED = "backlog_started"
+
+# States the poll loop leaves alone. Three of them are outcomes nasflow has
+# reached; "pending" is the opposite — nothing has happened to it yet, and
+# nothing may until a human sends it.
+_POLL_SKIPS = frozenset({"pending", "ready", "done", "ignored"})
+
+# Why a bulk action refuses a row, in the words the page shows.
+_UNKNOWN_ITEM = "unknown item"
+_MID_FLIGHT = "is being identified"
+_LINKED_INTO_STAGING = "is already linked into staging: move it, or send it again"
 
 
 class NotWaiting(Exception):
     """A human acted on an item that is no longer waiting for them."""
+
+
+@dataclass(frozen=True)
+class BulkResult:
+    """What a bulk action did, hash by hash.
+
+    A poll can legitimately move a row between the page's last fetch and the
+    click, so part of a selection being refused is normal rather than an error.
+    """
+
+    applied: list[str]
+    rejected: list[tuple[str, str]]
+
+
+def _send_refusal(state: str) -> str | None:
+    """Why `send` refuses this state, or None. The one spelling of the rule."""
+    return _MID_FLIGHT if state == "identifying" else None
+
+
+def _skip_refusal(state: str) -> str | None:
+    """Why `skip` refuses this state, or None. The one spelling of the rule."""
+    if state == "identifying":
+        return _MID_FLIGHT
+    if state == "ready":
+        # Its hardlinks are in staging, and `dest_root` is the only record of
+        # them: marking it ignored would abandon a folder nothing tracks.
+        return _LINKED_INTO_STAGING
+    return None
+
+
+def can_send(state: str) -> bool:
+    """Whether the Torrents page should offer Send for a row in this state."""
+    return _send_refusal(state) is None
+
+
+def can_skip(state: str) -> bool:
+    """Whether the Torrents page should offer Skip for a row in this state."""
+    return _skip_refusal(state) is None
 
 
 def _serialized(method):
@@ -83,10 +136,10 @@ class Pipeline:
             log.warning("qBittorrent unavailable: %s", exc)
             return
 
-        if self.cfg.skip_existing_on_first_run and not self.store.get_flag(_BASELINE_FLAG):
-            # Until the baseline is taken (it may wait on qBittorrent), nothing
-            # is processed: anything processed now would escape it.
-            self._take_baseline(torrents)
+        if not self.store.get_flag(BACKLOG_FLAG):
+            # Until the backlog is parked (it may wait on qBittorrent), nothing
+            # is processed: anything processed now would escape the pass.
+            self._mark_backlog(torrents)
             return
 
         for torrent in torrents:
@@ -97,7 +150,7 @@ class Pipeline:
             # one item's TMDB lookup, and sees the state as it is after it.
             with self._lock:
                 item = self.store.get(torrent.hash)
-                if item is not None and item.state in _SETTLED:
+                if item is not None and item.state in _POLL_SKIPS:
                     continue
                 if item is not None and item.state == "needs_you" and not item.retry:
                     continue  # waiting for a human; re-asking TMDB changes nothing
@@ -132,8 +185,23 @@ class Pipeline:
             return
 
         content = scan_content(source, self.cfg.media)
-        if content.kind != "unknown":
-            self.store.set_kind(hash_, content.kind)
+        # The Torrents page reads these from the database and never walks the
+        # filesystem, so the walk this item is already doing is where they have
+        # to be recorded. A scan that cannot classify the content says nothing
+        # new about it: keep the guess the row already carries.
+        #
+        # Nothing is recorded for a source that isn't there. `scan_content`
+        # reports a missing path as content with no videos, and writing that
+        # down would tell the page nasflow read the folder and found it empty,
+        # where it could not read it at all — two different rows there, and the
+        # triage sweep draws the same line (`_scan_for_triage`).
+        if source.exists():
+            self.store.set_scan(
+                hash_,
+                content.kind if content.kind != "unknown" else item.kind,
+                len(content.videos),
+                sum(video.size for video in content.videos),
+            )
 
         parsed = parse_release_name(item.name)
 
@@ -158,20 +226,25 @@ class Pipeline:
 
         self._link(hash_, content, Identification(decision.candidate, content.kind))
 
-    @_serialized
-    def _take_baseline(self, torrents) -> None:
-        """Settle everything finished before nasflow's first run, filing nothing.
+    def _mark_backlog(self, torrents) -> None:
+        """Park everything finished before nasflow's first run as `pending`.
 
-        Takes nothing while qBittorrent is still checking or moving torrents:
-        those are missing from `torrents` and would otherwise be filed later as
-        if they were new.
+        Files nothing: each one is a decision only the owner can make. Parks
+        nothing while qBittorrent is still checking or moving torrents, because
+        those are missing from `torrents` and would otherwise be met on a later
+        poll as new, and filed without ever being asked about.
+
+        Resumable, because a sweep of a few hundred folders is long enough to
+        be interrupted: with BACKLOG_STARTED set and BACKLOG_FLAG not, the
+        sweep begins again and skips the rows it already reached.
         """
-        if not self.store.is_empty():
-            # This database already tracks items: it predates the baseline, or
-            # ran with skip_existing_on_first_run off. Its items carry real
-            # states and human decisions that must not be overwritten.
-            self.store.set_flag(_BASELINE_FLAG)
-            log.info("database already tracks items: no first-run baseline needed")
+        if not self.store.get_flag(BACKLOG_STARTED) and self.store.counts_by_state():
+            # Rows but no sweep ever started: this database predates triage,
+            # so every row in it carries a state nasflow reached and a decision
+            # the owner may have made. Nothing here was parked, and nothing is.
+            self.store.set_flag(BACKLOG_STARTED)
+            self.store.set_flag(BACKLOG_FLAG)
+            log.info("database already tracks items: no backlog to triage")
             return
 
         try:
@@ -180,14 +253,64 @@ class Pipeline:
             log.warning("qBittorrent unavailable: %s", exc)
             return
         if settling:
-            log.info("first run: qBittorrent is still checking torrents; baseline waits")
+            log.info("first run: qBittorrent is still checking torrents; the backlog pass waits")
             return
 
+        # Its own commit, before the first park: a hard stop from here on must
+        # leave behind the fact that a sweep was under way, because no set of
+        # row states can be read back as "this one was interrupted".
+        self.store.set_flag(BACKLOG_STARTED)
         for torrent in torrents:
-            self.store.upsert_discovered(torrent)
-            self.store.set_state(torrent.hash, "done", reason="finished before nasflow started")
-        self.store.set_flag(_BASELINE_FLAG)
-        log.info("first run: left %d already-finished torrents alone", len(torrents))
+            # Locked per torrent, not for the whole sweep: a few hundred
+            # filesystem walks must not hold the board's threads out.
+            with self._lock:
+                parked = self.store.get(torrent.hash)
+                if parked is not None:
+                    # A row this sweep already parked, or one the owner decided
+                    # between two of its folder walks. Either way it has been
+                    # accounted for, and re-parking it would ask a second time
+                    # or throw their decision away. Only the facts the owner
+                    # judges by are worth filling in, and only while the row is
+                    # still waiting on them: a stop caught between a park and
+                    # its scan would otherwise leave a readable folder dashed
+                    # on the page as one nasflow could not read.
+                    if parked.state == "pending" and parked.video_count is None:
+                        self._scan_for_triage(torrent)
+                    continue
+                self.store.park_pending(torrent, reason="finished before nasflow started")
+                self._scan_for_triage(torrent)
+        self.store.set_flag(BACKLOG_FLAG)
+        # Counted from the rows, not from `torrents`: a resumed sweep sees
+        # torrents it parked last time and ones the owner has since decided.
+        waiting = self.store.counts_by_state().get("pending", 0)
+        log.info("first run: %d already-finished torrents await your decision", waiting)
+
+    def _scan_for_triage(self, torrent) -> None:
+        """Record the guess, size and video count the Torrents page shows, once,
+        so that reading the page never walks the filesystem.
+
+        A torrent nasflow cannot read is exactly one the owner should be
+        deciding about, so an unreadable path leaves `video_count` NULL — never
+        scanned, which is a different fact from a scan that counted zero — and
+        the row is still parked.
+        """
+        try:
+            source = to_host_path(
+                torrent.content_path, self.cfg.container_downloads_prefix, self.cfg.downloads_root
+            )
+            readable = source.exists()
+        except (ValueError, OSError) as exc:
+            log.debug("not scanning %s: %s", torrent.name, exc)
+            return
+        if not readable:
+            log.debug("not scanning %s: %s is gone", torrent.name, source)
+            return
+
+        content = scan_content(source, self.cfg.media)
+        kind = content.kind if content.kind != "unknown" else None
+        self.store.set_scan(
+            torrent.hash, kind, len(content.videos), sum(video.size for video in content.videos)
+        )
 
     # ---- human actions ---------------------------------------------------
 
@@ -216,10 +339,63 @@ class Pipeline:
         item = self.store.get(hash_)
         if item is None:
             return []
+        if item.state == "pending":
+            # Awaiting triage, not yet a human's decision to make: no TMDB
+            # request may be spent on it.
+            raise NotWaiting(f"item is {item.state}, not waiting for you")
         parsed = replace(parse_release_name(item.name), title_en=query, title_zh=None)
         found = self.tmdb.search(parsed, item.kind or "movie")
         self.store.set_candidates(hash_, found)
         return found
+
+    @_serialized
+    def send(self, hashes: list[str]) -> BulkResult:
+        """Reset rows to `discovered` and let the next poll identify them.
+
+        Nothing is identified inline: a few hundred rows must not become a few
+        hundred TMDB searches inside one request. The stored answer is cleared
+        too, because the usual reason to re-push something already filed is
+        that the last answer was wrong — nasflow must ask again rather than
+        silently re-file to the same place. The links it already made stay
+        where they are; only `dest_root` is forgotten.
+        """
+
+        def push(hash_: str) -> None:
+            self.store.clear_decision(hash_)
+            self.store.set_state(hash_, "discovered")
+
+        return self._bulk(hashes, _send_refusal, push)
+
+    @_serialized
+    def skip(self, hashes: list[str]) -> BulkResult:
+        """Settle rows the owner does not want filed, now or ever.
+
+        Reuses `ignored`: "skipped by you" and "marked not media" are the same
+        outcome, and only the reason text tells them apart.
+        """
+
+        def settle(hash_: str) -> None:
+            self.store.set_state(hash_, "ignored", reason="skipped by you")
+
+        return self._bulk(hashes, _skip_refusal, settle)
+
+    def _bulk(self, hashes, refusal, apply) -> BulkResult:
+        """Apply what is eligible and report the rest per hash.
+
+        Partial success, never an exception: one stale or unknown hash in a
+        selection of hundreds must not cost the owner the other decisions.
+        """
+        applied: list[str] = []
+        rejected: list[tuple[str, str]] = []
+        for hash_ in hashes:
+            item = self.store.get(hash_)
+            reason = _UNKNOWN_ITEM if item is None else refusal(item.state)
+            if reason is not None:
+                rejected.append((hash_, reason))
+                continue
+            apply(hash_)
+            applied.append(hash_)
+        return BulkResult(applied=applied, rejected=rejected)
 
     @_serialized
     def ignore(self, hash_: str) -> None:

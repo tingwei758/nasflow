@@ -1,7 +1,7 @@
 // The four-column board. Column keys and labels come from /api/meta; this file
 // only knows which keys get which card treatment.
 
-import { getBoard, getHealth, getMeta } from "./api.js";
+import { getBoard, getCounts, getHealth, getMeta } from "./api.js";
 import { basename, el } from "./dom.js";
 import { openResolve } from "./resolve.js";
 
@@ -13,6 +13,7 @@ const HEALTH_POLL_MS = 30000;
 const boardNode = document.getElementById("board");
 const statusNode = document.getElementById("status");
 const healthNode = document.getElementById("health");
+const pendingBadgeNode = document.getElementById("pending-badge");
 
 let meta = null;
 let lastBoard = null;
@@ -103,11 +104,22 @@ function setStatus(text, isError = false) {
   statusNode.classList.toggle("error", isError);
 }
 
+function renderPendingBadge(counts) {
+  const pending = counts.find((count) => count.key === "pending");
+  if (!pending || !pending.count) {
+    pendingBadgeNode.hidden = true;
+    return;
+  }
+  pendingBadgeNode.hidden = false;
+  pendingBadgeNode.textContent = ` ${pending.label} · ${pending.count}`;
+}
+
 async function refresh() {
   try {
-    const board = await getBoard();
+    const [board, counts] = await Promise.all([getBoard(), getCounts()]);
     lastBoard = board;
     render(board);
+    renderPendingBadge(counts);
     setStatus(`updated ${new Date().toLocaleTimeString()}`);
   } catch (error) {
     // Keep showing the last good board rather than blanking it.

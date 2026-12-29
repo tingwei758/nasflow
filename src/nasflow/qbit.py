@@ -150,5 +150,21 @@ def _to_torrent(raw: dict) -> Torrent:
         save_path=raw.get("save_path", ""),
         state=raw.get("state", ""),
         progress=float(raw.get("progress", 0.0)),
-        completed_on=int(raw.get("completed_on", 0)),
+        completed_on=_finished_at(raw),
     )
+
+
+def _finished_at(raw: dict) -> int:
+    """When qBittorrent finished the torrent, or 0 if it didn't say.
+
+    Both spellings are read rather than one being chosen: the documented
+    property is `completion_on`, and which name a given build sends cannot be
+    checked from here. This is the Torrents page's Finished column and its
+    default sort, so a wrong guess doesn't fail — it quietly dates the whole
+    backlog to 1970, costing the owner the clearest signal for a bulk skip.
+    """
+    for key in ("completion_on", "completed_on"):
+        value = raw.get(key)
+        if value is not None:
+            return int(value)
+    return 0

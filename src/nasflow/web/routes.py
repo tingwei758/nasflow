@@ -11,22 +11,31 @@ from ..layout import plan_links
 from ..models import Identification
 from ..naming import parse_release_name
 from ..pathmap import to_host_path
-from ..pipeline import NotWaiting
+from ..pipeline import NotWaiting, can_send, can_skip
 from ..scan import scan_content
 from ..tmdb import TmdbUnavailable
 from .schemas import (
     COLUMN_LABELS,
     COLUMNS,
     STATE_TO_COLUMN,
+    STATUS_LABELS,
+    TAB_LABELS,
+    TAB_STATES,
+    TABS,
+    BulkOut,
     CandidateOut,
     ColumnOut,
+    CountOut,
+    HashesIn,
     HealthCheckOut,
     HealthOut,
     ItemOut,
     MetaOut,
     PreviewOut,
+    RejectionOut,
     ResolveIn,
     SearchOut,
+    TorrentRowOut,
 )
 
 
@@ -108,6 +117,34 @@ def build_router(pipeline, store, cfg, health: HealthRegistry | None = None) -> 
             grouped[column].append(_to_out(item, detailed=column == "needs_you"))
         return grouped
 
+    @router.get("/api/torrents")
+    def torrents(status: str = "pending", q: str = "") -> list[TorrentRowOut]:
+        """A database read only: the guess, size and count were persisted by
+        the backlog scan, so this path never touches the filesystem."""
+        if status not in TAB_STATES:
+            raise HTTPException(status_code=404, detail="unknown tab")
+        return [_torrent_row(item) for item in store.items_for(TAB_STATES[status], q)]
+
+    @router.get("/api/counts")
+    def counts() -> list[CountOut]:
+        by_state = store.counts_by_state()
+        return [
+            CountOut(
+                key=tab,
+                label=TAB_LABELS[tab],
+                count=sum(by_state.get(state, 0) for state in TAB_STATES[tab]),
+            )
+            for tab in TABS
+        ]
+
+    @router.post("/api/torrents/send")
+    def send_torrents(body: HashesIn) -> BulkOut:
+        return _bulk_out(pipeline.send(body.hashes))
+
+    @router.post("/api/torrents/skip")
+    def skip_torrents(body: HashesIn) -> BulkOut:
+        return _bulk_out(pipeline.skip(body.hashes))
+
     @router.post("/api/items/{hash_}/resolve")
     def resolve(hash_: str, body: ResolveIn) -> dict[str, str]:
         _require(hash_)
@@ -139,6 +176,8 @@ def build_router(pipeline, store, cfg, health: HealthRegistry | None = None) -> 
         _require(hash_)
         try:
             found = pipeline.search(hash_, q)
+        except NotWaiting as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         except TmdbUnavailable as exc:
             raise HTTPException(status_code=503, detail=f"TMDB unavailable: {exc}") from exc
         return SearchOut(candidates=[CandidateOut(**_candidate_fields(c)) for c in found])
@@ -150,3 +189,27 @@ def _candidate_fields(candidate) -> dict:
     fields = asdict(candidate)
     fields.pop("kind", None)
     return fields
+
+
+def _torrent_row(item) -> TorrentRowOut:
+    return TorrentRowOut(
+        hash=item.hash,
+        name=item.name,
+        kind=item.kind,
+        video_count=item.video_count,
+        total_bytes=item.total_bytes,
+        completed_on=item.completed_on,
+        status=item.state,
+        status_label=STATUS_LABELS[item.state],
+        reason=item.reason,
+        dest_root=item.dest_root,
+        can_send=can_send(item.state),
+        can_skip=can_skip(item.state),
+    )
+
+
+def _bulk_out(result) -> BulkOut:
+    return BulkOut(
+        applied=result.applied,
+        rejected=[RejectionOut(hash=h, reason=reason) for h, reason in result.rejected],
+    )

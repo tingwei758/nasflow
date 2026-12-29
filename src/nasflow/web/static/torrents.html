@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nasflow · Torrents</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/torrents.js"></script>
+</head>
+<body>
+  <header class="top">
+    <h1>nasflow</h1>
+    <nav class="nav">
+      <a href="/">Board</a>
+      <a href="/torrents.html" aria-current="page">Torrents</a>
+    </nav>
+    <span id="status" class="status" role="status"></span>
+  </header>
+
+  <main class="torrents">
+    <div id="tabs" class="tabs" role="tablist" aria-label="Filter by status"></div>
+
+    <div class="toolbar">
+      <input id="filter" type="search" placeholder="Filter by release name…" aria-label="Filter by release name">
+      <button id="refresh" class="btn" type="button">Refresh</button>
+    </div>
+
+    <div id="bulkbar" class="bulkbar"></div>
+
+    <table class="rows">
+      <thead>
+        <tr>
+          <th></th>
+          <th>Name</th>
+          <th>Guess</th>
+          <th>Size</th>
+          <th>Videos</th>
+          <th>Finished</th>
+          <th>Status</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </main>
+
+  <noscript>
+    The Torrents page needs JavaScript. The raw state is at <a href="/api/torrents">/api/torrents</a>.
+  </noscript>
+</body>
+</html>

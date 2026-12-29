@@ -8,7 +8,7 @@ import pytest
 from nasflow.config import Config
 from nasflow.db import Store
 from nasflow.models import Candidate
-from nasflow.pipeline import NotWaiting, Pipeline
+from nasflow.pipeline import BACKLOG_FLAG, BACKLOG_STARTED, BulkResult, NotWaiting, Pipeline
 from nasflow.qbit import QbitUnavailable, Torrent
 from nasflow.tmdb import TmdbUnavailable
 
@@ -48,11 +48,13 @@ class FakeTmdb:
         self.results = results or {}
         self.fail = False
         self.calls = []  # health probes only
+        self.searches = []  # every query asked of TMDB, spent or not
 
     def search(self, parsed, kind):
+        query = parsed.title_en or parsed.title_zh
+        self.searches.append(query)
         if self.fail:
             raise TmdbUnavailable("down")
-        query = parsed.title_en or parsed.title_zh
         return list(self.results.get(query, []))
 
     def get(self, tmdb_id, kind):
@@ -111,13 +113,26 @@ def env(tmp_path):
     cfg = Config(
         downloads_root=downloads, staging_root=staging, db_path=tmp_path / "nasflow.db",
         qb_url="http://qb", qb_username="u", qb_password="p", tmdb_api_key="k",
-        # These fixtures test processing; the first-run baseline has its own tests.
-        skip_existing_on_first_run=False,
     )
     store = Store(cfg.db_path)
+    # These fixtures test processing; the backlog pass has its own tests. A
+    # store carrying the flag is what an already-triaged install looks like.
+    store.set_flag(BACKLOG_FLAG)
     qbit = FakeQbit()
     tmdb = FakeTmdb()
     return cfg, store, qbit, tmdb, downloads, staging
+
+
+@pytest.fixture
+def untriaged(env):
+    """`env` over a database that has never run the backlog pass.
+
+    That is what a fresh deploy looks like, and the one condition under which
+    the pass runs; `env`'s own store carries BACKLOG_FLAG.
+    """
+    cfg, _, qbit, tmdb, downloads, staging = env
+    cfg = replace(cfg, db_path=cfg.db_path.with_name("untriaged.db"))
+    return cfg, Store(cfg.db_path), qbit, tmdb, downloads, staging
 
 
 def build(cfg, store, qbit, tmdb):
@@ -618,71 +633,142 @@ def test_unexpected_error_text_never_carries_a_secret(env):
     assert "RuntimeError" in reason
 
 
-# ---- spec non-goal: no backfill of what qBittorrent finished before us -------
-
-def _first_run(env, **overrides):
+def test_filing_a_torrent_records_what_the_scan_saw(env):
+    # The Torrents page reads the guess, size and count from the database, so
+    # a filed row that never recorded them renders as a row nasflow could not
+    # read -- which is what the Filed tab, the re-push surface, is made of.
     cfg, store, qbit, tmdb, downloads, staging = env
-    cfg = replace(cfg, skip_existing_on_first_run=True, **overrides)
-    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.95)]}
-    return build(cfg, store, qbit, tmdb)
+    t = make_season(downloads, BM_S06, episodes=3)
+    qbit.torrents = [t]
+    tmdb.results = {"Black Mirror": [cand(2, "黑镜", "Black Mirror", 2011, 0.96, "tv")]}
+    build(cfg, store, qbit, tmdb).poll_once()
+    item = store.get(t.hash)
+    assert item.state == "ready" and item.kind == "tv"
+    assert item.video_count == 3
+    assert item.total_bytes == sum(p.stat().st_size for p in (downloads / BM_S06).iterdir())
 
 
-def test_first_poll_settles_existing_torrents_without_linking(env):
+def test_filing_keeps_a_guess_a_later_scan_cannot_confirm(env):
     cfg, store, qbit, tmdb, downloads, staging = env
+    t = make_junk(downloads, JUNK)
+    store.upsert_discovered(t)
+    store.set_scan(t.hash, "movie", 1, 8_000_000_000)  # what triage saw
+    qbit.torrents = [t]
+    build(cfg, store, qbit, tmdb).poll_once()
+    item = store.get(t.hash)
+    assert item.kind == "movie"  # a scan finding no video says nothing new
+    assert item.video_count == 0 and item.total_bytes == 0
+
+
+def test_filing_a_source_that_is_gone_records_no_scan_facts(env):
+    # "nasflow couldn't read it" and "nasflow read it and found nothing" are
+    # different rows on the Torrents page -- three dashes against 0 B / 0 --
+    # and a path that isn't there is the first of those. `scan_content` reports
+    # it as content with no videos, so only not recording keeps the row honest.
+    cfg, store, qbit, tmdb, downloads, staging = env
+    gone = Torrent("G", "Gone.2019.1080p", "/downloads/Gone.2019.1080p", "/downloads/",
+                   "seeding", 1.0, 0)
+    store.upsert_discovered(gone)  # sent by the owner; its folder has since left
+    qbit.torrents = [gone]
+    build(cfg, store, qbit, tmdb).poll_once()
+    item = store.get("G")
+    assert item.state == "needs_you" and item.reason  # it still stops, with a reason
+    assert item.video_count is None and item.total_bytes == 0
+
+
+# ---- the first-poll backlog pass: parked for a human, never filed unasked ----
+
+def test_first_poll_parks_existing_torrents_as_pending(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
     old = make_movie(downloads, PEGASUS)
     qbit.torrents = [old]
-    _first_run(env).poll_once()
+    build(cfg, store, qbit, tmdb).poll_once()
     item = store.get(old.hash)
-    assert item.state == "done" and "before" in item.reason
+    assert item.state == "pending" and "before" in item.reason
     assert not any(staging.rglob("*.mkv"))
 
 
-def test_torrents_finishing_after_the_first_poll_are_processed(env):
-    cfg, store, qbit, tmdb, downloads, staging = env
-    p = _first_run(env)
-    p.poll_once()  # nothing finished yet: the baseline is empty, but taken
+def test_the_backlog_pass_scans_each_torrent_once(untriaged):
+    # the guess, size and count the table shows, without a walk per request
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    old = make_season(downloads, BM_S06, episodes=3)
+    qbit.torrents = [old]
+    build(cfg, store, qbit, tmdb).poll_once()
+    item = store.get(old.hash)
+    assert item.kind == "tv" and item.video_count == 3 and item.total_bytes > 0
+
+
+def test_a_pending_row_stays_inert_over_many_polls(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    old = make_movie(downloads, PEGASUS)
+    qbit.torrents = [old]
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.99)]}
+    p = build(cfg, store, qbit, tmdb)
+    for _ in range(3):
+        p.poll_once()
+    assert store.get(old.hash).state == "pending"
+    assert not any(staging.rglob("*.mkv"))
+    assert tmdb.searches == []  # no TMDB request is spent on a row awaiting triage
+
+
+def test_an_unreadable_torrent_still_becomes_a_pending_row(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    gone = Torrent("G", "Gone.2019.1080p", "/elsewhere/Gone.2019.1080p", "/elsewhere/",
+                   "seeding", 1.0, 1700000000)
+    qbit.torrents = [gone]
+    build(cfg, store, qbit, tmdb).poll_once()
+    item = store.get("G")
+    assert item.state == "pending" and item.video_count is None
+
+
+def test_torrents_finishing_after_the_backlog_pass_are_filed(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.95)]}
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()  # nothing finished yet: the backlog is empty, but marked
     new = make_movie(downloads, PEGASUS)
     qbit.torrents = [new]
     p.poll_once()
     assert store.get(new.hash).state == "ready"
 
 
-def test_baseline_waits_for_qbittorrent_to_answer(env):
-    cfg, store, qbit, tmdb, downloads, staging = env
-    p = _first_run(env)
+def test_the_backlog_pass_waits_for_qbittorrent_to_answer(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    p = build(cfg, store, qbit, tmdb)
     qbit.fail = True
     p.poll_once()
     qbit.fail = False
     old = make_movie(downloads, PEGASUS)
     qbit.torrents = [old]
     p.poll_once()
-    assert store.get(old.hash).state == "done"
+    assert store.get(old.hash).state == "pending"
 
 
-def test_baseline_is_taken_once_per_database(env):
-    cfg, store, qbit, tmdb, downloads, staging = env
-    _first_run(env).poll_once()
+def test_the_backlog_pass_runs_once_per_database(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.95)]}
+    build(cfg, store, qbit, tmdb).poll_once()
     new = make_movie(downloads, PEGASUS)
     qbit.torrents = [new]
-    _first_run(env).poll_once()  # e.g. after a container restart
+    build(cfg, store, qbit, tmdb).poll_once()  # e.g. after a container restart
     assert store.get(new.hash).state == "ready"
 
 
-def test_baseline_waits_while_qbittorrent_is_still_checking(env):
-    cfg, store, qbit, tmdb, downloads, staging = env
-    p = _first_run(env)
+def test_the_backlog_pass_waits_while_qbittorrent_is_still_checking(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    p = build(cfg, store, qbit, tmdb)
     early = make_movie(downloads, PEGASUS)
     qbit.torrents, qbit.checking = [], True  # just restarted: nothing counts as completed yet
     p.poll_once()
     assert store.get(early.hash) is None
     qbit.torrents, qbit.checking = [early], False
     p.poll_once()
-    assert store.get(early.hash).state == "done"
+    assert store.get(early.hash).state == "pending"
     assert not any(staging.rglob("*.mkv"))
 
 
-def test_upgrading_an_existing_database_keeps_every_item_as_it_was(env):
-    cfg, store, qbit, tmdb, downloads, staging = env
+def test_upgrading_an_existing_database_keeps_every_item_as_it_was(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
     ready = make_movie(downloads, PEGASUS)
     ignored = make_movie(downloads, "Not.A.Movie.2020.1080p")
     waiting = make_movie(downloads, "Some.Unknown.Film.2021.1080p")
@@ -693,12 +779,386 @@ def test_upgrading_an_existing_database_keeps_every_item_as_it_was(env):
     store.set_resolution(waiting.hash, 1)
     store.set_state(waiting.hash, "needs_you", reason="2 close matches")
     qbit.torrents = [ready, ignored, waiting]
-    _first_run(env).poll_once()
+    build(cfg, store, qbit, tmdb).poll_once()
     assert store.get(ready.hash).state == "ready"
     assert store.get(ignored.hash).state == "ignored"
     assert store.get(waiting.hash).state == "needs_you"
     assert store.get(waiting.hash).chosen_tmdb_id == 1
-    assert store.get_flag("baseline_taken") is True
+    assert store.get_flag(BACKLOG_FLAG) is True
+
+
+@pytest.mark.parametrize("state", ["identifying", "needs_you", "ready", "done", "ignored"])
+def test_a_database_holding_any_acted_on_row_is_left_alone(untriaged, state):
+    # these states mean nasflow has already done something with the row, so
+    # the pass marks nothing and files nothing
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    existing = make_movie(downloads, LONGMEN)
+    store.upsert_discovered(existing)
+    store.set_state(existing.hash, state)
+    newcomer = make_movie(downloads, PEGASUS)
+    qbit.torrents = [existing, newcomer]
+    build(cfg, store, qbit, tmdb).poll_once()
+    assert store.get_flag(BACKLOG_FLAG) is True
+    assert store.get(existing.hash).state == state
+    assert store.get(newcomer.hash) is None  # the pass marked nothing
+
+
+def test_a_database_that_never_started_a_sweep_predates_triage(untriaged):
+    # Rows, but no sweep ever begun: nasflow wrote these before triage existed,
+    # so whatever state they are in is one it reached rather than a park. The
+    # started flag is the only thing that tells this apart from a sweep that
+    # was interrupted -- the row states cannot, and a "discovered" row is the
+    # case where they look identical.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    existing = make_movie(downloads, LONGMEN)
+    store.upsert_discovered(existing)  # mid-flight when the old version stopped
+    newcomer = make_movie(downloads, PEGASUS)
+    qbit.torrents = [existing, newcomer]
+    build(cfg, store, qbit, tmdb).poll_once()
+    assert store.get_flag(BACKLOG_FLAG) is True
+    assert store.get(existing.hash).state == "discovered"
+    assert store.get(newcomer.hash) is None  # the pass parked nothing
+
+
+def test_a_discovered_row_from_a_mid_sweep_send_is_left_alone(untriaged):
+    # The owner sends a parked row while the sweep is still walking folders,
+    # which leaves it "discovered". Re-parking it on resume would ask about
+    # something they have already answered and forget the push.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    sent = make_movie(downloads, PEGASUS)
+    unreached = make_movie(downloads, LONGMEN)
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.99)]}
+    store.set_flag(BACKLOG_STARTED)  # the sweep had begun
+    store.upsert_discovered(sent)  # and `send` left this behind
+    qbit.torrents = [sent, unreached]
+
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()  # the sweep resumes
+    assert store.get(sent.hash).state == "discovered"
+    assert store.get(unreached.hash).state == "pending"
+    assert store.get_flag(BACKLOG_FLAG) is True
+
+    p.poll_once()  # the push is honoured, and nothing else is filed
+    assert store.get(sent.hash).state == "ready"
+    assert store.get(unreached.hash).state == "pending"
+
+
+def test_a_resumed_sweep_keeps_a_decision_made_while_it_ran(untriaged):
+    # Skip is reachable between two of the sweep's folder walks, because the
+    # sweep takes the lock per torrent. The resume must park what it never
+    # reached without touching what the owner settled in the meantime.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    skipped = make_movie(downloads, PEGASUS)
+    unreached = make_movie(downloads, LONGMEN)
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.99)]}
+    qbit.torrents = [skipped, unreached]
+    p = build(cfg, store, qbit, tmdb)
+
+    store.set_flag(BACKLOG_STARTED)
+    store.park_pending(skipped, reason="finished before nasflow started")
+    p.skip([skipped.hash])
+
+    p.poll_once()  # the sweep resumes
+    assert store.get(skipped.hash).state == "ignored"
+    assert "skipped by you" in store.get(skipped.hash).reason
+    assert store.get(unreached.hash).state == "pending"
+    assert store.get_flag(BACKLOG_FLAG) is True
+
+    p.poll_once()
+    assert store.get(skipped.hash).state == "ignored"
+    assert not any(staging.rglob("*.mkv"))
+    assert tmdb.searches == []
+
+
+def test_a_resumed_sweep_does_not_walk_a_folder_it_already_scanned(untriaged):
+    # Leaving a row alone covers what the sweep recorded about it, not just its
+    # state: re-walking is the expensive half of a sweep, and the guess, size
+    # and count are what the Torrents page shows for it.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    scanned = make_movie(downloads, PEGASUS)
+    unreached = make_movie(downloads, LONGMEN)
+    qbit.torrents = [scanned, unreached]
+
+    store.set_flag(BACKLOG_STARTED)
+    store.park_pending(scanned, reason="finished before nasflow started")
+    store.set_scan(scanned.hash, "tv", 14, 63_000_000_000)  # what its walk found
+
+    build(cfg, store, qbit, tmdb).poll_once()  # the sweep resumes
+
+    item = store.get(scanned.hash)
+    assert (item.kind, item.video_count, item.total_bytes) == ("tv", 14, 63_000_000_000)
+    assert store.get(unreached.hash).video_count == 1  # and the rest were walked
+
+
+def test_an_interrupted_backlog_pass_carries_on_with_the_rest(untriaged):
+    # A crash partway through a long sweep leaves rows and the started flag
+    # behind, but no end flag. The torrents it never reached must not then be
+    # met as new and filed: that is the one outcome this feature exists to
+    # prevent.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    swept = make_movie(downloads, LONGMEN)
+    unswept = make_movie(downloads, PEGASUS)
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.99)]}
+    store.set_flag(BACKLOG_STARTED)
+    store.upsert_discovered(swept)
+    store.set_state(swept.hash, "pending", reason="finished before nasflow started")
+    qbit.torrents = [swept, unswept]
+
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    p.poll_once()  # a pass that gave up would have filed the unswept row here
+
+    assert store.get(unswept.hash).state == "pending"
+    assert store.get(swept.hash).state == "pending"
+    assert store.get_flag(BACKLOG_FLAG) is True
+    assert not any(staging.rglob("*.mkv"))
+    assert tmdb.searches == []
+
+
+def test_a_resumed_sweep_scans_the_row_its_stop_caught_mid_park(untriaged):
+    # The row a hard stop caught between its park and its scan is parked but
+    # unscanned, and the page dashes an unscanned row as one nasflow could not
+    # read. Left that way it reads as "skip me" when the folder is fine, so a
+    # resumed sweep fills in the facts without touching the decision.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    caught = make_movie(downloads, LONGMEN)
+    store.set_flag(BACKLOG_STARTED)
+    store.park_pending(caught, reason="finished before nasflow started")
+    qbit.torrents = [caught]
+
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+
+    item = store.get(caught.hash)
+    assert item.state == "pending"
+    assert item.video_count == 1
+    assert item.total_bytes == 8_000_000_000
+    assert tmdb.searches == []
+
+
+def test_a_crash_mid_scan_still_leaves_its_row_pending(untriaged, monkeypatch):
+    # Stands in for a hard process stop (container restart, OOM kill, NAS
+    # reboot) landing inside the filesystem walk itself, which is where
+    # almost all of the sweep's wall-clock time goes. scan_content never
+    # raises in production (os.walk swallows errors), so this is not an
+    # exception-handling test -- raising here is only the available way to
+    # simulate "the sweep did not get past this torrent" in-process.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    crashing = make_movie(downloads, LONGMEN)
+    unswept = make_movie(downloads, PEGASUS)
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.99)]}
+    qbit.torrents = [crashing, unswept]
+
+    def crash(self, torrent):
+        raise RuntimeError("process died")
+
+    monkeypatch.setattr(Pipeline, "_scan_for_triage", crash)
+
+    p = build(cfg, store, qbit, tmdb)
+    with pytest.raises(RuntimeError):
+        p.poll_once()
+
+    # The park is a single commit, and it runs before the walk.
+    assert store.get(crashing.hash).state == "pending"
+    assert store.get(unswept.hash) is None  # the sweep never reached it
+
+    monkeypatch.undo()  # the restarted process resumes with a working scan
+    p.poll_once()
+
+    assert store.get(unswept.hash).state == "pending"
+    assert store.get(crashing.hash).state == "pending"
+    assert store.get_flag(BACKLOG_FLAG) is True
+    assert not any(staging.rglob("*.mkv"))
+    assert tmdb.searches == []
+
+
+def test_a_hard_stop_cannot_leave_a_backlog_row_half_parked(untriaged, monkeypatch):
+    # The sweep parks a row in one statement. Recording it as "discovered" and
+    # then updating it to "pending" would be two commits, and a hard stop in
+    # the gap leaves a durable "discovered" row behind; refusing `set_state`
+    # stands in for dying there.
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    old = make_movie(downloads, PEGASUS)
+    qbit.torrents = [old]
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the backlog pass must park a row in one statement")
+
+    monkeypatch.setattr(Store, "set_state", refuse)
+    build(cfg, store, qbit, tmdb).poll_once()
+
+    assert store.get(old.hash).state == "pending"
+
+
+def test_a_skip_during_an_unfinished_sweep_keeps_the_rest_unfiled(untriaged, monkeypatch):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    first = make_movie(downloads, LONGMEN)
+    unswept = make_movie(downloads, PEGASUS)
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.99)]}
+    qbit.torrents = [first, unswept]
+    p = build(cfg, store, qbit, tmdb)
+
+    def skip_then_die(self, torrent):   # the owner skips a row, then the NAS reboots
+        self.skip([torrent.hash])
+        raise RuntimeError("process died")
+
+    monkeypatch.setattr(Pipeline, "_scan_for_triage", skip_then_die)
+    with pytest.raises(RuntimeError):
+        p.poll_once()
+    monkeypatch.undo()
+
+    p.poll_once()  # restart: the gate used to see "ignored" and set the flag
+    p.poll_once()  # and this used to file everything the sweep never reached
+    assert store.get(unswept.hash).state == "pending"
+    assert not any(staging.rglob("*.mkv"))
+
+
+# ---- the two decisions: send into the pipeline, or skip for good ------------
+
+def test_send_resets_a_pending_row_and_the_next_poll_files_it(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    old = make_movie(downloads, PEGASUS)
+    qbit.torrents = [old]
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.99)]}
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    assert p.send([old.hash]) == BulkResult(applied=[old.hash], rejected=[])
+    assert store.get(old.hash).state == "discovered"
+    p.poll_once()
+    assert store.get(old.hash).state == "ready"
+    assert (staging / "Movies/飞驰人生 (2019)/飞驰人生 (2019).mkv").exists()
+
+
+def test_send_forgets_a_previous_answer(env):
+    # a filed item re-pushed must be asked about again, not re-filed to the
+    # same place on the strength of the answer that was wrong
+    cfg, store, qbit, tmdb, downloads, staging = env
+    t = make_movie(downloads, LONGMEN)
+    qbit.torrents = [t]
+    tmdb.results = {"龙门飞甲": [cand(72113, "龙门飞甲", "Dragon Gate", 2011, 0.94)]}
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    p.resolve(t.hash, 72113)
+    assert store.get(t.hash).state == "ready"
+    p.send([t.hash])
+    assert store.get(t.hash).chosen_tmdb_id is None and store.get(t.hash).dest_root is None
+    assert store.get_candidates(t.hash) == []
+
+
+def test_sending_a_ready_item_leaves_its_staging_folder_alone(env):
+    cfg, store, qbit, tmdb, downloads, staging = env
+    t = make_movie(downloads, PEGASUS)
+    qbit.torrents = [t]
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.95)]}
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    folder = staging / "Movies/飞驰人生 (2019)"
+    link = folder / "飞驰人生 (2019).mkv"
+    source = downloads / PEGASUS / f"{PEGASUS}.mkv"
+    p.send([t.hash])
+    assert store.get(t.hash).state == "discovered" and store.get(t.hash).dest_root is None
+    p.poll_once()
+    assert tmdb.searches == ["Pegasus", "Pegasus"]  # genuinely asked again
+    # nasflow deletes nothing: the link it made is still the same name for the
+    # same bytes, so re-identifying to the same title just re-files the row.
+    assert link.stat().st_ino == source.stat().st_ino
+    assert store.get(t.hash).state == "ready"
+    assert store.get(t.hash).dest_root == str(folder)
+
+
+def test_send_refuses_an_item_being_identified(env):
+    cfg, store, qbit, tmdb, downloads, staging = env
+    t = make_movie(downloads, PEGASUS)
+    qbit.torrents = [t]
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    store.set_state(t.hash, "identifying")
+    result = p.send([t.hash])
+    assert result.applied == [] and result.rejected[0][0] == t.hash
+    assert "identified" in result.rejected[0][1]
+    assert store.get(t.hash).state == "identifying"
+
+
+def test_searching_a_pending_row_is_refused_and_spends_nothing(untriaged):
+    # a pending hash is on the Torrents page, so it is discoverable; no TMDB
+    # request may be spent on a row awaiting the owner's decision
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    old = make_movie(downloads, PEGASUS)
+    qbit.torrents = [old]
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    with pytest.raises(NotWaiting):
+        p.search(old.hash, "Pegasus")
+    assert tmdb.searches == []
+    assert store.get_candidates(old.hash) == []
+
+
+def test_searching_a_waiting_row_still_works(env):
+    # the board's Choose… dialog contract: the guard is for `pending` only
+    cfg, store, qbit, tmdb, downloads, staging = env
+    t = make_movie(downloads, LONGMEN)
+    qbit.torrents = [t]
+    tmdb.results = {"Dragon Inn": [cand(5, "龙门客栈", "Dragon Inn", 1967, 0.5)]}
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    assert store.get(t.hash).state == "needs_you"
+    assert [c.tmdb_id for c in p.search(t.hash, "Dragon Inn")] == [5]
+
+
+def test_skip_settles_a_pending_row(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    old = make_movie(downloads, PEGASUS)
+    qbit.torrents = [old]
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    assert p.skip([old.hash]).applied == [old.hash]
+    assert store.get(old.hash).state == "ignored" and "skipped by you" in store.get(old.hash).reason
+
+
+def test_skip_refuses_a_ready_item(env):
+    # its hardlinks are in staging; ignoring it would abandon an untracked folder
+    cfg, store, qbit, tmdb, downloads, staging = env
+    t = make_movie(downloads, PEGASUS)
+    qbit.torrents = [t]
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.95)]}
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    result = p.skip([t.hash])
+    assert result.applied == [] and "staging" in result.rejected[0][1]
+    assert store.get(t.hash).state == "ready"
+
+
+def test_a_bulk_action_applies_what_it_can_and_reports_the_rest(untriaged):
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    waiting = make_movie(downloads, PEGASUS)
+    mid_flight = make_movie(downloads, LONGMEN)
+    qbit.torrents = [waiting, mid_flight]
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    store.set_state(mid_flight.hash, "identifying")
+    result = p.send([waiting.hash, mid_flight.hash, "no-such-hash"])
+    assert result.applied == [waiting.hash]
+    assert sorted(h for h, _ in result.rejected) == sorted([mid_flight.hash, "no-such-hash"])
+
+
+def test_a_decision_survives_a_restart(untriaged):
+    # the point of the whole feature: never ask twice
+    cfg, store, qbit, tmdb, downloads, staging = untriaged
+    a = make_movie(downloads, LONGMEN)
+    b = make_movie(downloads, PEGASUS)
+    qbit.torrents = [a, b]
+    tmdb.results = {"Pegasus": [cand(1, "飞驰人生", "Pegasus", 2019, 0.99)]}
+    p = build(cfg, store, qbit, tmdb)
+    p.poll_once()
+    p.skip([a.hash])
+    p.send([b.hash])
+    store.close()
+
+    reopened = Store(cfg.db_path)
+    assert reopened.get(a.hash).state == "ignored"
+    build(cfg, reopened, qbit, tmdb).poll_once()
+    assert reopened.get(a.hash).state == "ignored"
+    assert reopened.get(b.hash).state == "ready"
 
 
 def test_last_poll_at_is_none_until_the_first_poll(env):

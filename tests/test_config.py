@@ -183,8 +183,9 @@ def test_sibling_roots_with_a_shared_prefix_are_fine(tmp_path):
     assert cfg.staging_root.name == "downloads2"
 
 
-def test_existing_torrents_are_skipped_on_first_run_by_default(tmp_path):
-    assert load_config(write_minimal(tmp_path)).skip_existing_on_first_run is True
+def test_a_config_naming_the_removed_first_run_setting_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="skip_existing_on_first_run"):
+        load_config(write_toml(tmp_path, "\nskip_existing_on_first_run = true\n"))
 
 
 def test_health_settings_default_when_absent(tmp_path):

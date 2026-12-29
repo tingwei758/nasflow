@@ -9,6 +9,39 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
+from ..db import STATES
+
+# The Torrents page's filter tabs, and the states behind each one. "all"
+# spans every state the board also shows, so a row in flight never vanishes.
+TABS: tuple[str, ...] = ("pending", "filed", "skipped", "all")
+
+TAB_LABELS = {
+    "pending": "Awaiting decision",
+    "filed": "Filed",
+    "skipped": "Skipped",
+    "all": "All",
+}
+
+TAB_STATES: dict[str, list[str]] = {
+    "pending": ["pending"],
+    "filed": ["done"],
+    "skipped": ["ignored"],
+    "all": list(STATES),
+}
+
+# One label per persisted state, so the same row reads the same way on the
+# board and in the Torrents table. `done`/`ignored` reuse the tab wording
+# above because they are each exactly one tab's states.
+STATUS_LABELS = {
+    "discovered": "Downloaded",
+    "pending": "Awaiting decision",
+    "identifying": "Identifying",
+    "needs_you": "Needs you",
+    "ready": "Ready to move",
+    "done": "Filed",
+    "ignored": "Skipped",
+}
+
 # Internal state -> board column. `done` and `ignored` have no column: they
 # have left the board.
 STATE_TO_COLUMN = {
@@ -93,3 +126,38 @@ class HealthOut(BaseModel):
     # False only on an actual failure: a check nobody has run yet is not red.
     ok: bool
     checks: list[HealthCheckOut]
+
+
+class TorrentRowOut(BaseModel):
+    hash: str
+    name: str
+    kind: str | None
+    video_count: int | None
+    total_bytes: int
+    completed_on: int
+    status: str
+    status_label: str
+    reason: str
+    dest_root: str | None
+    can_send: bool
+    can_skip: bool
+
+
+class CountOut(BaseModel):
+    key: str
+    label: str
+    count: int
+
+
+class HashesIn(BaseModel):
+    hashes: list[str]
+
+
+class RejectionOut(BaseModel):
+    hash: str
+    reason: str
+
+
+class BulkOut(BaseModel):
+    applied: list[str]
+    rejected: list[RejectionOut]
